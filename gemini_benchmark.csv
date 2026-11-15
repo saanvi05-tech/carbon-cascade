@@ -1,0 +1,24 @@
+run,model,provider,latency_ms,answer
+1,gemini-3.6-flash,Gemini Cloud,11212.964999984251,"**Artificial Intelligence (AI)** is the simulation of human intelligence in machines. It enables computers to perform tasks that typically require human cognition, such as learning, reasoning, problem-solving, and understanding language. 
+
+Instead of relying solely on explicit programming, modern AI analyzes vast amounts of data using smart algorithms to identify complex patterns and make predictions. This process is known as machine learning. 
+
+Today, AI powers everyday technologies like virtual assistants, search engines, medical diagnostics, and autonomous vehicles. By automating tasks and augmenting human capabilities, AI is rapidly transforming how we live, work, and solve real-world challenges."
+2,gemini-3.6-flash,Gemini Cloud,13731.11410002457,"**Artificial Intelligence** is the technology enabling machines to simulate human intelligence. Designed to learn, reason, and adapt, AI systems analyze vast amounts of data to identify patterns, solve complex problems, and make decisions with minimal human intervention. 
+
+It encompasses fields like Machine Learning, where algorithms continuously improve from experience, and Deep Learning, which uses neural networks inspired by the human brain. 
+
+Today, AI powers applications ranging from virtual assistants and search engines to medical diagnostics and autonomous vehicles. Ultimately, AI transforms modern society by automating routine tasks, enhancing human productivity, and unlocking valuable insights at speeds far beyond human capabilities."
+3,gemini-3.6-flash,Gemini Cloud,13927.920799993444,"Artificial intelligence is the simulation of human intelligence by computer systems. By analyzing vast amounts of data, AI learns patterns, solves problems, and makes decisions without explicit programming for every scenario. 
+
+It powers everyday tools like voice assistants, recommendation engines, spam filters, and autonomous vehicles. Through techniques like machine learning and deep learning, systems continually improve their performance over time. 
+
+Currently, most applications use narrow AI, which excels at specific tasks. The ultimate goal for some researchers is general AI, capable of adaptable reasoning across any domain. Ultimately, AI aims to enhance our human capabilities and automate complex tasks efficiently."
+4,gemini-3.6-flash,Gemini Cloud,8781.99359998689,"Artificial Intelligence (AI) is the technology that enables computers and machines to simulate human intelligence. It allows systems to learn from data, reason through complex problems, adapt to new inputs, and perform tasks traditionally requiring human cognition. 
+
+AI encompasses subfields like Machine Learning, where algorithms automatically improve through experience, and Natural Language Processing, which enables machines to comprehend human speech. 
+
+Everyday applications range from virtual smartphone assistants and recommendation engines to advanced medical diagnostics and self-driving vehicles. Ultimately, AI aims to automate routine processes, enhance human productivity, and solve intricate challenges faster and more accurately than is humanly possible today."
+5,gemini-3.6-flash,Gemini Cloud,13496.432699990692,"Artificial Intelligence (AI) refers to computer systems designed to mimic human cognitive functions, such as learning, reasoning, and problem-solving. Instead of relying solely on explicit instructions, AI processes vast datasets using advanced algorithms to identify patterns, make decisions, and continuously improve its performance over time. 
+
+Techniques like machine learning drive modern AI, enabling computers to understand language, recognize images, and predict future outcomes. Everyday applications range from virtual assistants and recommendation engines to self-driving cars and medical diagnostics. Ultimately, AI transforms technology from a simple tool into an active partner, automating complex tasks and expanding what humans can achieve today."
