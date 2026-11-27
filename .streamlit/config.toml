@@ -1,0 +1,30 @@
+[theme]
+base = "light"
+primaryColor = "#253B37"
+backgroundColor = "#F5F3EA"
+secondaryBackgroundColor = "#DDE8DC"
+textColor = "#253B37"
+linkColor = "#253B37"
+linkUnderline = false
+borderColor = "#D9E0D7"
+font = "'Inter Tight':https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&display=swap"
+headingFont = "'Inter Tight':https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;600;700&display=swap"
+codeFont = "'IBM Plex Mono':https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap"
+baseRadius = "0px"
+buttonRadius = "0px"
+showWidgetBorder = true
+showSidebarBorder = false
+paddingTop = "1.2rem"
+paddingBottom = "3rem"
+headingFontWeights = [600, 600, 500, 500, 400, 400]
+dataframeHeaderBackgroundColor = "#DDE8DC"
+dataframeHeaderTextColor = "#253B37"
+dataframeBorderColor = "#D9E0D7"
+chartCategoricalColors = ["#253B37", "#829B87", "#BFD4D8", "#E8E1F2", "#DDE8DC", "#D9E0D7"]
+
+[theme.sidebar]
+backgroundColor = "#F5F3EA"
+secondaryBackgroundColor = "#DDE8DC"
+textColor = "#253B37"
+borderColor = "#D9E0D7"
+linkColor = "#253B37"

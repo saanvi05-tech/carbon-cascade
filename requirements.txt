@@ -1,9 +1,10 @@
-@"
+
 requests
 python-dotenv
-google-genai
 codecarbon
 nvidia-ml-py
 streamlit
 pandas
-"@ | Set-Content requirements.txt
+plotly
+numpy
+google-genai
