@@ -1,10 +1,24 @@
+# Pinned for reproducible, auditable installs.
+# Refresh with: python -m pip install --upgrade -r requirements.txt
+# Audit with:   python -m pip install pip-audit && python -m pip_audit -r requirements.txt
 
-requests
-python-dotenv
-codecarbon
-nvidia-ml-py
-streamlit
-pandas
-plotly
-numpy
-google-genai
+# Dashboard
+streamlit==1.67.0
+pandas==3.1.1
+plotly==7.2.0
+numpy==2.5.5
+requests==2.34.2
+python-dotenv==1.2.4
+cryptography==50.0.2
+
+# Cloud inference
+google-genai==3.6.1
+
+# Local GPU telemetry and carbon helpers
+nvidia-ml-py==13.615.71
+codecarbon==3.3.3
+
+# Local inference worker API
+fastapi==0.165.0
+uvicorn==0.54.0
+pydantic==2.14.4
