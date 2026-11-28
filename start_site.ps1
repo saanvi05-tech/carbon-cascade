@@ -22,9 +22,9 @@ function Test-Port([int]$port) {
 
 # Keep one source of truth for the local model name.
 $workerSource = Get-Content -Raw (Join-Path $root 'local_worker.py')
-$modelMatch = [regex]::Match($workerSource, '(?m)^\s*LOCAL_MODEL\s*=\s*["'']([^"'']+)["'']')
+$modelMatch = [regex]::Match($workerSource, '(?m)^\s*DEFAULT_LOCAL_MODEL\s*=\s*["'']([^"'']+)["'']')
 if (-not $modelMatch.Success) {
-    throw 'LOCAL_MODEL was not found in local_worker.py.'
+    throw 'DEFAULT_LOCAL_MODEL was not found in local_worker.py.'
 }
 $model = $modelMatch.Groups[1].Value
 
