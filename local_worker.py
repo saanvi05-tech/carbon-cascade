@@ -22,8 +22,10 @@ logger = logging.getLogger(__name__)
 # CONFIGURATION
 # --------------------------------------------------
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-LOCAL_MODEL = "qwen2.5:1.5b"
+OLLAMA_BASE_URL = (get_setting("OLLAMA_BASE_URL", use_secrets=False) or "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_URL = f"{OLLAMA_BASE_URL}/api/chat"
+OLLAMA_TAGS_URL = f"{OLLAMA_BASE_URL}/api/tags"
+LOCAL_MODEL = get_setting("OLLAMA_MODEL", use_secrets=False) or "qwen2.5:1.5b"
 MAX_PROMPT_CHARS = 12_000
 RATE_WINDOW = 60
 RATE_MAX = 30
@@ -177,7 +179,7 @@ def health():
 
     try:
         response = requests.get(
-            "http://127.0.0.1:11434/api/tags",
+            OLLAMA_TAGS_URL,
             timeout=5,
             allow_redirects=False,
         )

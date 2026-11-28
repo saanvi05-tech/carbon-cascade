@@ -16,6 +16,20 @@ This file records what is ready locally and what still needs a domain, hosting a
 | Local backups | Enabled automatically; secrets excluded |
 | Google Analytics 4 | Code hook added; disabled until a valid ID is configured |
 
+## Public deployment: Streamlit Cloud + worker
+
+Streamlit Community Cloud hosts the dashboard only. It cannot keep an Ollama server and a second FastAPI process alive in the same managed container, so this repo deploys as two services from one branch:
+
+1. **Worker on Render.** Create a new **Web Service** from `saanvi05-tech/carbon-cascade`, branch `carbon-cascade-hybrid`. Render reads `render.yaml`, builds `Dockerfile.worker`, downloads `qwen2.5:1.5b`, and serves the health check at `/health`. Set `CARBON_WORKER_TOKEN` in Render secrets. Generate it with `python -c "import secrets; print(secrets.token_urlsafe(48))"`; keep the printed value out of chat and Git.
+2. **Dashboard on Streamlit Community Cloud.** Sign in with GitHub, choose **New app**, then:
+   - Repository: `saanvi05-tech/carbon-cascade`
+   - Branch: `carbon-cascade-hybrid`
+   - Main file: `dashboard.py`
+3. **Set Streamlit secrets.** Copy `deploy/streamlit-secrets.example.toml` into **App settings → Secrets**. Use the Render service URL for `LOCAL_WORKER_URL`, the same worker token, a strong `CARBON_CASCADE_SECRET`, and a PBKDF2 hash in `CARBON_CASCADE_PASSWORD_HASH`. Leave Gemini empty unless a real key and daily cap are configured there.
+4. **Verify.** Open the Streamlit URL, check the status strip for **Online**, sign up or sign in, run one Local Qwen prompt, and open the run receipt.
+
+Important: the public app starts with its own empty `carbon_cascade.db` and `accounts.db`. No local database, password file, `.env`, or private prompt data is committed or uploaded. Cloud container files are ephemeral, so long-term persistence needs an external database; the local site and its data remain untouched.
+
 ## Still needs your domain or accounts
 
 1. **HTTPS padlock.** Point the domain at the server, open ports 80/443, and run the Caddy config in `deploy/Caddyfile`. Caddy provisions and renews the certificate automatically. Until this is done, `http://localhost:8501/` has no public padlock.

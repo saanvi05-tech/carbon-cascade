@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: carbon-cascade-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile.worker
+    plan: starter
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: CARBON_WORKER_TOKEN
+        sync: false
+      - key: CARBON_CASCADE_GRID_INTENSITY
+        value: "386"
+      - key: OLLAMA_MODEL
+        value: qwen2.5:1.5b
+      - key: OLLAMA_BASE_URL
+        value: http://127.0.0.1:11434
+    disk:
+      name: carbon-cascade-ollama
+      mountPath: /root/.ollama
+      sizeGB: 10
