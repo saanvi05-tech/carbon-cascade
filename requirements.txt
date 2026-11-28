@@ -10,6 +10,7 @@ numpy==2.5.5
 requests==2.34.2
 python-dotenv==1.2.4
 cryptography==50.0.2
+google-genai==3.6.1
 
 # Local GPU telemetry
 nvidia-ml-py==13.615.71

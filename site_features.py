@@ -97,6 +97,17 @@ def _dialog(title: str):
     return deco(title)
 
 
+def _drawer(title: str):
+    """Right-side st.dialog where available; plain inline on very old Streamlit."""
+    deco = getattr(st, "dialog", None)
+    if deco is None:
+        return lambda fn: fn
+    try:
+        return deco(title, width=410, position="right")
+    except TypeError:
+        return deco(title)
+
+
 # --------------------------------------------------------------------------- #
 # Cookies, consent, theme (features 2, 6)
 # --------------------------------------------------------------------------- #
@@ -169,17 +180,19 @@ def get_theme() -> str:
     return "light"
 
 
-def theme_button() -> None:
+def theme_button(*, key: str = "theme_btn", reopen_tools: bool = False) -> None:
     dark = get_theme() == "dark"
     if st.button(
         "Light mode" if dark else "Dark mode",
         icon=":material/light_mode:" if dark else ":material/dark_mode:",
-        key="theme_btn", help="Switch colour theme", width="content",
+        key=key, help="Switch colour theme", width="content",
     ):
         new = "light" if dark else "dark"
         st.query_params["theme"] = new
         if consent_state() == "accepted":
             queue_cookie(THEME_COOKIE, new, 180)
+        if reopen_tools:
+            st.session_state["_reopen_site_tools"] = True
         st.rerun()
 
 
@@ -369,13 +382,13 @@ def copy_button(text: str, label: str = "Copy", mode: str = "text") -> None:
     if mode == "text" and not text:
         return
     dark = get_theme() == "dark"
-    bg, fg, line = ("#2E4843", "#F5F3EA", "#2B3E39") if dark else ("#FFFFFF", "#253B37", "#D9E0D7")
+    bg, fg, line = ("#1E5143", "#F2F5F3", "#2A5A4D") if dark else ("#FFFFFF", "#17342C", "#D5DDD8")
     payload = "window.parent.location.href" if mode == "link" else json.dumps(text).replace("</", "<\\/")
     components.html(
-        f"""<style>body{{margin:0}}button{{font:600 12px 'Inter Tight',system-ui,sans-serif;min-height:38px;
+        f"""<style>body{{margin:0}}button{{font:600 12px 'Fira Sans',system-ui,sans-serif;min-height:38px;
 padding:0 12px;border:1px solid {line};border-radius:2px;background:{bg};color:{fg};cursor:pointer;
-transition:border-color .14s,transform .12s}}button:hover{{border-color:#829B87}}button:active{{transform:scale(.985)}}
-button:focus-visible{{outline:2px solid #829B87;outline-offset:2px}}</style>
+transition:border-color .14s,transform .12s}}button:hover{{border-color:#123A31}}button:active{{transform:scale(.985)}}
+button:focus-visible{{outline:2px solid #46A8E8;outline-offset:2px}}</style>
 <button id="b" type="button">{html.escape(label)}</button><span id="s" role="status" aria-live="polite" style="position:absolute;left:-9999px"></span>
 <script>
 const b=document.getElementById('b'),s=document.getElementById('s'),L={json.dumps(label)};
@@ -413,21 +426,25 @@ SEARCH_PAGES = [
 
 FAQ = [
     ("What does Carbon Cascade do?",
-     "It handles every prompt locally when a worker is available and uses a clearly labeled built-in demo when it is not. "
-     "No paid cloud APIs are called and no credits are spent.", None),
+     "In the original hybrid design, simple and moderate prompts went to a local Qwen 2.5 1.5B model through Ollama "
+     "and complex prompts went to Gemini. Weak local answers escalated to Gemini, and a Gemini failure fell back "
+     "to the local model. This deployment is local by default; Cloud Gemini is an explicit Playground choice and "
+     "only works when an API key and model are configured.", None),
     ("How is GPU energy measured?",
      "NVML power sampling covers the whole GPU during the monitoring window. It includes background activity, so it is "
      "an upper bound on what the model itself used.", None),
-    ("Why do archived cloud rows show N/A for energy?",
+    ("Why does Gemini show N/A for energy?",
      "Cloud energy is neither measured nor estimated here. Missing values always display as N/A, never as zero.", None),
     ("Does the dashboard calculate CO₂e?",
-     "No. CO₂e appears exactly as recorded in the database. If nothing was recorded, nothing is shown.", None),
+     "No. The dashboard only shows what is recorded. The local worker can record CO₂e from measured GPU energy "
+     "when a grid intensity (gCO₂e/kWh) is configured; otherwise it stays N/A.", None),
     ("How do I point the dashboard at my database?",
      "Open Data source in the top bar, or set an environment variable before launching.",
      "export CARBON_CASCADE_DB=/path/to/your.db\nstreamlit run dashboard.py"),
     ("How do I run a Gemini-only baseline?",
-     "This free site does not create new Gemini runs. Baseline rows already in routing_logs are compared "
-     "on the benchmark page.", None),
+     "Cloud Gemini runs are manual and opt-in, not automatic. To prepare a baseline, select Cloud Gemini after "
+     "configuring it, or log runs into routing_logs with the word baseline (or gemini_only) in routing_reason "
+     "or measurement_method. The benchmark page then compares them against normal routing.", None),
     ("Does the dashboard change my data?",
      "Analytics views open the database read-only. The Playground records completed local or demo runs in "
      "routing_logs through the project's existing logger. The site can also write "
@@ -438,6 +455,9 @@ FAQ = [
     ("Who can use the Playground?",
      "Every signed-in account can use the interactive Playground for free. Runs are rate-limited and "
      "recorded in routing_logs. Admins additionally control the data source and user roles.", None),
+    ("How are cloud costs controlled?",
+     "Cloud Gemini requires a cost acknowledgement on every browser session. An optional daily run cap is "
+     "reserved before each cloud call, and cache hits never spend credits or consume that cap.", None),
 ]
 
 
@@ -528,58 +548,87 @@ def validate_contact(name: str, email: str, message: str) -> list[str]:
     return errors
 
 
-@_dialog("Send this message?")
-def confirm_send(payload: dict) -> None:
-    st.write("Please check the details before sending.")
+def _save_contact(payload: dict) -> None:
+    """Write an encrypted contact row and report the result inside the drawer."""
+    row = {"ts": datetime.now().isoformat(timespec="seconds"), **payload,
+           **st.session_state.get("utm", {})}
+    if _append_jsonl(CONTACT_FILE, row):
+        st.session_state["contact_sent"] = True
+        st.session_state["contact_count"] = st.session_state.get("contact_count", 0) + 1
+        st.session_state["contact_last_ts"] = time.time()
+        success_state("Message sent", f"Saved to {CONTACT_FILE.name}. We will reply by email.")
+        st.toast("Message sent. Thank you!", icon=":material/check_circle:")
+    else:
+        st.session_state["contact_error"] = True
+        error_state("Message not saved", "The app could not write to its folder. Try again or use the repository issues page.")
+        st.toast("Could not save your message.", icon=":material/error:")
+
+
+def _contact_form() -> None:
+    """Inline contact form rendered inside the Site tools drawer."""
+    if time.time() - float(st.session_state.get("contact_last_ts", 0) or 0) < 3:
+        error_state("Please wait", "Try again in a few seconds.")
+        return
+    with st.form("contact_form", border=False):
+        name = st.text_input("Name", max_chars=80)
+        email = st.text_input("Email", max_chars=120)
+        topic = st.selectbox("Topic", TOPICS)
+        message = st.text_area("Message", max_chars=1000, height=100)
+        submitted = st.form_submit_button("Review and send")
+    if submitted:
+        errors = validate_contact(name, email, message)
+        if errors:
+            error_state("Check the form", " ".join(errors))
+            return
+        payload = {"name": _CTRL.sub("", name.strip()), "email": _CTRL.sub("", email.strip()),
+                   "topic": topic, "message": _CTRL.sub("", message.strip())}
+        st.session_state["contact_pending"] = payload
+        _contact_review(payload)
+
+
+def _contact_review(payload: dict) -> None:
+    """Confirmation step rendered inside the drawer, without a nested dialog."""
+    st.markdown("**Check the details before sending.**")
     st.text(f'From:  {payload["name"]} <{payload["email"]}>\nTopic: {payload["topic"]}')
-    st.text_area("Message", payload["message"], disabled=True, height=110, key="confirm_msg_view")
+    st.text_area("Message", payload["message"], disabled=True, height=100, key="contact_review")
     c1, c2 = st.columns(2)
     if c1.button("Send message", type="primary", key="contact_yes"):
-        row = {"ts": datetime.now().isoformat(timespec="seconds"), **payload,
-               **st.session_state.get("utm", {})}
-        if _append_jsonl(CONTACT_FILE, row):
-            st.session_state["contact_sent"] = True
-            st.session_state["contact_count"] = st.session_state.get("contact_count", 0) + 1
-            st.toast("Message sent. Thank you!", icon=":material/check_circle:")
-        else:
-            st.session_state["contact_error"] = True
-            st.toast("Could not save your message.", icon=":material/error:")
-        st.rerun()
+        st.session_state.pop("contact_pending", None)
+        _save_contact(payload)
+        return
     if c2.button("Cancel", key="contact_no"):
-        st.rerun()
+        st.session_state.pop("contact_pending", None)
+        _contact_form()
+
+
+def _contact_success() -> None:
+    success_state("Message sent", f"Saved to {CONTACT_FILE.name}. We will reply by email.")
+    if st.button("Send another", key="contact_again"):
+        st.session_state["contact_sent"] = False
+        _contact_form()
+
+
+def contact_section() -> None:
+    """Inline contact flow for the Site tools drawer."""
+    if st.session_state.pop("contact_error", False):
+        error_state("Message not saved", "The app could not write to its folder. Try again or use the repository issues page.")
+    if st.session_state.get("contact_sent"):
+        _contact_success()
+        return
+    if st.session_state.get("contact_count", 0) >= 5:
+        error_state("Message limit reached", "You can send up to 5 messages per visit.")
+        return
+
+    pending = st.session_state.get("contact_pending")
+    if pending:
+        _contact_review(pending)
+        return
+    _contact_form()
 
 
 def contact_popover() -> None:
-    with st.popover("Contact", icon=":material/mail:", key="contact_popover"):
-        if st.session_state.pop("contact_error", False):
-            error_state("Message not saved", "The app could not write to its folder. Try again or use the repository issues page.")
-        if st.session_state.get("contact_sent"):
-            success_state("Message sent", f"Saved to {CONTACT_FILE.name}. We will reply by email.")
-            if st.button("Send another", key="contact_again"):
-                st.session_state["contact_sent"] = False
-                st.rerun()
-            return
-        if st.session_state.get("contact_count", 0) >= 5:
-            error_state("Message limit reached", "You can send up to 5 messages per visit.")
-            return
-        now = time.time()
-        if now - float(st.session_state.get("contact_last_ts", 0) or 0) < 3:
-            error_state("Please wait", "Try again in a few seconds.")
-            return
-        with st.form("contact_form", border=False):
-            name = st.text_input("Name", max_chars=80)
-            email = st.text_input("Email", max_chars=120)
-            topic = st.selectbox("Topic", TOPICS)
-            message = st.text_area("Message", max_chars=1000, height=120)
-            submitted = st.form_submit_button("Review and send")
-        if submitted:
-            st.session_state["contact_last_ts"] = now
-            errors = validate_contact(name, email, message)
-            if errors:
-                error_state("Check the form", " ".join(errors))
-            else:
-                confirm_send({"name": _CTRL.sub("", name.strip()), "email": _CTRL.sub("", email.strip()),
-                              "topic": topic, "message": _CTRL.sub("", message.strip())})
+    """Compatibility alias for callers that still expect the old popover name."""
+    contact_section()
 
 
 # --------------------------------------------------------------------------- #
@@ -912,13 +961,7 @@ def auth_gate() -> bool:
     return False
 
 
-@_dialog("My account")
-def account_dialog() -> None:
-    user = current_user()
-    if not user:
-        return
-    st.write(f"Signed in as **{html.escape(user['email'])}** · {user['role']}")
-    st.divider()
+def _password_section(user: dict) -> None:
     with st.form("change_password_form", border=False):
         current = st.text_input(
             "Current password", type="password", key="pw_current",
@@ -937,17 +980,13 @@ def account_dialog() -> None:
                 error_state("Passwords do not match", "Enter the same new password twice.")
             elif accounts.change_password(user["id"], current, new_pw):
                 st.session_state["password_updated"] = True
+                st.session_state["_reopen_site_tools"] = True
                 st.rerun()
             else:
-                error_state(
-                    "Password not changed", "Your current password did not match."
-                )
+                error_state("Password not changed", "Your current password did not match.")
 
 
-@_dialog("Manage users")
-def manage_accounts_dialog() -> None:
-    if not is_admin():
-        return
+def _users_section() -> None:
     st.write(
         "Viewer accounts can use the Playground and read every analytics view. "
         "Set a person to **admin** to unlock data controls and user management."
@@ -955,9 +994,7 @@ def manage_accounts_dialog() -> None:
     me = current_user()
     for user in accounts.list_users():
         if me and user["id"] == me["id"]:
-            st.markdown(
-                f"**{html.escape(user['email'])}** · you · {user['role']}"
-            )
+            st.markdown(f"**{html.escape(user['email'])}** · you · {user['role']}")
             continue
         with st.container(border=True):
             st.markdown(f"**{html.escape(user['email'])}**")
@@ -971,47 +1008,128 @@ def manage_accounts_dialog() -> None:
                 accounts.set_role(user["id"], role)
                 accounts.set_active(user["id"], active)
                 st.toast("Account updated.", icon=":material/check_circle:")
+                st.session_state["_reopen_site_tools"] = True
                 st.rerun()
+
+
+def _signout_button(key: str, *, primary: bool = False, container=None) -> bool:
+    target = container or st
+    return target.button(
+        "Sign out", icon=":material/logout:", key=key, width="content",
+        type="primary" if primary else "secondary",
+    )
+
+
+def _signout_section() -> None:
+    confirm = st.session_state.pop("site_signout_confirm", False)
+    if _signout_button("signout_btn"):
+        confirm = True
+    if not confirm:
+        return
+    st.markdown("**Sign out?** You will need to sign in again to view the dashboard.")
+    c1, c2 = st.columns(2)
+    yes = _signout_button("signout_yes", primary=True, container=c1)
+    cancel = c2.button("Cancel", key="signout_no")
+    if yes:
+        _sign_out()
+    if cancel:
+        st.session_state.pop("site_signout_confirm", None)
+        _signout_button("signout_again")
+
+
+def account_section() -> None:
+    """Inline account controls for the Site tools drawer."""
+    user = current_user()
+    if not user:
+        return
+    st.markdown(f"**{html.escape(user['email'])}** · {user['role']}")
+    with st.expander("My account"):
+        _password_section(user)
+    if is_admin():
+        with st.expander("Manage users"):
+            _users_section()
+    _signout_section()
+
+
+@_dialog("My account")
+def account_dialog() -> None:
+    """Compatibility alias; the drawer renders this content inline."""
+    user = current_user()
+    if user:
+        with st.expander("My account", expanded=True):
+            _password_section(user)
+
+
+@_dialog("Manage users")
+def manage_accounts_dialog() -> None:
+    """Compatibility alias; the drawer renders this content inline."""
+    if is_admin():
+        with st.expander("Manage users", expanded=True):
+            _users_section()
 
 
 @_dialog("Sign out?")
 def confirm_signout() -> None:
-    st.write("You will need to sign in again to view the dashboard.")
-    c1, c2 = st.columns(2)
-    if c1.button("Sign out", type="primary", key="signout_yes"):
-        _sign_out()
-    if c2.button("Cancel", key="signout_no"):
-        st.rerun()
+    """Compatibility alias; the drawer renders this content inline."""
+    _signout_section()
 
 
-def databar_extras(carry: dict) -> None:
-    """Search, theme, contact and account controls for the existing top data bar."""
-    search_popover(carry)
-    theme_button()
-    contact_popover()
+def _drawer_section(number: str, title: str) -> None:
+    st.html(
+        f'<div class="drawer-section"><b>{html.escape(number)}</b>'
+        f'<span>{html.escape(title)}</span></div>'
+    )
+
+
+@_drawer("Site tools")
+def site_tools_dialog(carry: dict, repo_url: str) -> None:
+    """Right-side drawer with every site-wide utility except search."""
+    st.html(
+        '<div class="drawer-intro"><b>TOOLS &amp; ACCOUNT</b>'
+        '<p>Appearance, contact, account and source. Search stays in the navigation.</p></div>'
+    )
+    _drawer_section("01", "Appearance")
+    theme_button(reopen_tools=True)
+    st.divider()
+    _drawer_section("02", "Contact")
+    contact_section()
+    st.divider()
+    _drawer_section("03", "Account")
+    account_section()
+    st.divider()
+    _drawer_section("04", "Source")
+    st.link_button("Repository", utm_url(repo_url, "site_tools_drawer"), width="content")
+    st.caption("Search lives in the navigation bar.")
+
+
+def site_tools(carry: dict, repo_url: str) -> None:
+    """Header trigger for the Site tools drawer."""
     if st.session_state.pop("password_updated", False):
         st.toast("Password updated.", icon=":material/check_circle:")
-    if current_user():
-        if st.button(
-            "My account", icon=":material/person:", key="account_btn", width="content"
-        ):
-            account_dialog()
-        if is_admin() and st.button(
-            "Manage users", icon=":material/group:", key="admin_btn", width="content"
-        ):
-            manage_accounts_dialog()
-        if st.button(
-            "Sign out", icon=":material/logout:", key="signout_btn", width="content"
-        ):
-            confirm_signout()
+    opened = st.button(
+        "Site tools", icon=":material/tune:", key="site_tools_btn", width="content"
+    )
+    if opened:
+        site_tools_dialog(carry, repo_url)
+    elif st.session_state.pop("_reopen_site_tools", False):
+        site_tools_dialog(carry, repo_url)
 
 
 # --------------------------------------------------------------------------- #
 # Dark charts (feature 2)
 # --------------------------------------------------------------------------- #
 
-_DARK_MAP = {"#253B37": "#E8EFE9", "#D9E0D7": "#2B3E39", "#66776C": "#A5B9AC",
-             "#FFFFFF": "#16231F", "#F5F3EA": "#0F1917", "#DDE8DC": "#2A4540"}
+_DARK_MAP = {
+    # Approved light palette -> high-contrast dark equivalents
+    "#123A31": "#E8F1EC", "#46A8E8": "#46A8E8", "#C06642": "#E58A63",
+    "#F0A93C": "#F5BE62", "#D5DDD8": "#2A5A4D", "#17342C": "#F2F5F3",
+    "#65746B": "#A8C2B6", "#E7EFEA": "#1B4A3F", "#F2F5F3": "#0D211C",
+    "#FFFFFF": "#123A31",
+    # Legacy tokens kept for cached/custom figures
+    "#253B37": "#E8EFE9", "#D9E0D7": "#2B3E39", "#66776C": "#A5B9AC",
+    "#F5F3EA": "#0D211C", "#DDE8DC": "#2A4540", "#BFD4D8": "#46A8E8",
+    "#829B87": "#E8F1EC", "#E8E1F2": "#F5BE62",
+}
 
 
 def dark_charts(style_fn):
@@ -1037,8 +1155,8 @@ FEATURE_CSS = """
 <style>
 /* 17 skip link */
 .skip-link { position: absolute; left: -9999px; top: 8px; z-index: 500; padding: 10px 14px;
-  background: var(--ink); color: #F5F3EA; font: 600 12px var(--mono); border-radius: 2px; text-decoration: none; }
-.skip-link:focus { left: 12px; outline: 2px solid var(--mist); outline-offset: 2px; }
+  background: var(--ink); color: var(--canvas); font: 600 12px var(--mono); border-radius: 2px; text-decoration: none; }
+.skip-link:focus { left: 12px; outline: 2px solid var(--sky); outline-offset: 2px; }
 #main-content:focus { outline: none; }
 
 /* 4 loading: slim animated bar while the script runs, plus a calmer spinner */
@@ -1068,16 +1186,16 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 /* 13 back to top */
 .to-top { position: fixed; right: 20px; bottom: 20px; z-index: 150; width: 42px; height: 42px;
   display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 2px;
-  background: var(--ink); color: #F5F3EA; font: 600 18px var(--mono); text-decoration: none;
-  box-shadow: 0 4px 14px rgba(37, 59, 55, .18);
+  background: var(--ink); color: var(--canvas); font: 600 18px var(--mono); text-decoration: none;
+  box-shadow: 0 4px 14px rgba(18, 58, 49, .18);
   transition: background-color 160ms var(--ease), transform 160ms var(--ease); }
 .to-top:hover { background: var(--secondary); transform: translateY(-2px); }
-.to-top:focus-visible { outline: 2px solid var(--mist); outline-offset: 2px; }
+.to-top:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
 
 /* 6 cookie banner */
 .st-key-cookie_banner { position: fixed; left: 16px; bottom: 16px; z-index: 200; width: min(460px, calc(100vw - 32px));
   padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
-  box-shadow: 0 18px 44px rgba(37, 59, 55, .18); animation: cc-in 240ms var(--ease) backwards; }
+  box-shadow: 0 18px 44px rgba(18, 58, 49, .18); animation: cc-in 240ms var(--ease) backwards; }
 .st-key-cookie_banner p { font-size: 12px; line-height: 18px; margin: 0 0 8px; }
 
 /* 9 account card */
@@ -1087,12 +1205,26 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 .stApp [data-testid="stForm"] { border: 0; padding: 0; }
 
 /* 19 error and 20 success states, reusing the empty-state layout */
-.empty-state.is-error { border-left: 2px solid var(--ink); }
-.empty-state.is-error .empty-mark { background: var(--ink); color: #F5F3EA; border-color: var(--ink); }
-.empty-state.is-success { border-left: 2px solid var(--moss); }
+.empty-state.is-error { border-left: 2px solid var(--terra); }
+.empty-state.is-error .empty-mark { background: var(--terra); color: #FFFFFF; border-color: var(--terra); }
+.empty-state.is-success { border-left: 2px solid var(--forest); }
 .empty-state.is-success .empty-mark { background: var(--moss); color: #fff; border-color: var(--moss); }
 .note.bad::before { content: "Error"; display: inline-block; margin-right: 8px; padding: 0 6px;
-  font: 600 9px var(--mono); letter-spacing: .1em; text-transform: uppercase; background: var(--ink); color: #F5F3EA; border-radius: 2px; }
+  font: 600 var(--fs-micro) var(--mono); letter-spacing: .1em; text-transform: uppercase; background: var(--terra); color: #FFFFFF; border-radius: 2px; }
+
+/* Site tools drawer */
+.drawer-intro { padding: 2px 0 10px; }
+.drawer-intro b { color: var(--secondary); font: 600 10px var(--mono); letter-spacing: .12em; }
+.drawer-intro p { margin: 6px 0 0; color: var(--secondary); font-size: 12px; line-height: 17px; }
+.drawer-section { display: flex; align-items: center; gap: 9px; margin: 4px 0 10px; }
+.drawer-section b { display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  color: var(--secondary); font: 10px var(--mono); }
+.drawer-section span { color: var(--text); font: 600 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+.stApp [data-testid="stDialog"] div[role="dialog"] { border-left: 1px solid var(--line) !important;
+  border-radius: 0 !important; box-shadow: -18px 0 50px rgba(18,58,49,.18) !important; }
+.stApp [data-testid="stDialog"] [data-testid="stDialogHeader"] { padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.stApp [data-testid="stDialog"] .drawer-section + div { margin-top: 0; }
 
 /* 1 search results */
 .search-hits { display: grid; gap: 2px; min-width: 280px; }
@@ -1107,7 +1239,7 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 /* 15 updated dates */
 .foot-base time { color: inherit; }
 
-/* 10 mobile: data bar actions wrap instead of overflowing */
+/* 10 mobile: data bar wraps instead of overflowing */
 .st-key-databar { flex-wrap: wrap; }
 @media (max-width: 640px) {
   .st-key-databar { gap: 8px; }
@@ -1120,11 +1252,11 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 .print-head { display: none; }
 @media print {
   :root { --canvas: #fff; --surface: #fff; --sage: #eef2ec; --line: #c9d2c8; --text: #111; --secondary: #333;
-    --ink: #253B37; --mist: #8aa; --wash: #f6f6f6; }
+    --ink: #123A31; --mist: #9cc; --wash: #f6f6f6; }
   .stApp, main.stMain, [data-testid="stAppViewContainer"], [data-testid="stMain"], section.main
     { height: auto !important; overflow: visible !important; position: static !important; }
   .stApp { background: #fff !important; }
-  .site-head, .st-key-databar, .st-key-cookie_banner, .to-top, .skip-link, .mobile-nav,
+  .site-head, .st-key-headactions, .st-key-databar, .st-key-cookie_banner, .to-top, .skip-link, .mobile-nav,
   [data-testid="stPopover"], [data-testid="stToolbar"], [data-testid="stHeader"], .modebar,
   iframe, .stElementContainer:has(iframe) { display: none !important; }
   .print-head { display: block; margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid #999; font: 11px var(--mono); }
@@ -1140,15 +1272,21 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 
 DARK_CSS = """
 <style>
-:root { --canvas: #0F1917; --surface: #16231F; --sage: #1F302B; --mist: #BFD4D8; --lavender: #8F88AD;
-  --line: #2B3E39; --text: #E8EFE9; --secondary: #A5B9AC; --moss: #829B87; --ink: #2E4843;
-  --hairline: rgba(232, 239, 233, .14); --wash: rgba(232, 239, 233, .035); --bad: #E8EFE9; color-scheme: dark; }
+:root {
+  --forest: #1E5143; --forest-deep: #143B31; --terra: #E58A63; --sky: #46A8E8; --amber: #F5BE62;
+  --forest-wash: #1B4A3F; --sky-wash: #123F55; --terra-wash: #4A2A20; --amber-wash: #4A3515;
+  --canvas: #0D211C; --surface: #123A31; --sage: #1B4A3F; --mist: #BFE7FA; --lavender: #4A3515;
+  --line: #2A5A4D; --text: #F2F5F3; --secondary: #A8C2B6; --moss: #46A8E8; --ink: #1E5143;
+  --hairline: rgba(242, 245, 243, .14); --wash: rgba(242, 245, 243, .04); --bad: #F2F5F3;
+  color-scheme: dark;
+}
 .stApp, .stApp [data-testid="stMarkdownContainer"], .stApp [data-testid="stWidgetLabel"] p,
 .stApp label, .stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stExpander"] summary,
 .stApp [data-testid="stExpander"] p, .stApp [data-testid="stToast"] { color: var(--text); }
 .kpi, .kpi-value, .dark-panel, .dark-value, .split-row b, .nav-cta, .brand-mark-frame, .menu-toggle,
-.skip-link, .to-top, .empty-state.is-error .empty-mark { color: #F5F3EA; }
-.kpi:first-child { background: #3A5A53; }
+.skip-link, .to-top { color: var(--canvas); }
+.empty-state.is-error .empty-mark { color: #FFFFFF; }
+.kpi:first-child { background: #143B31; }
 .page-eyebrow b, .sec::before, .foot-links a:hover { color: var(--mist); }
 .stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"], .stApp [data-baseweb="textarea"],
 .stApp [data-baseweb="select"] > div { background-color: var(--surface) !important; border-color: var(--line) !important; }
