@@ -30,7 +30,6 @@ backups/
 *_backup.py
 dashboard_backup_before_*.py
 dashboard_before_*.py
-dashboard_*.py
 gpu_monitor_backup.py
 contact_messages.jsonl
 utm_log.jsonl

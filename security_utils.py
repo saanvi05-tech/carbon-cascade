@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 
 import pandas as pd
@@ -62,6 +63,16 @@ def safe_db_path(path: str, app_root: Path, *, allow_env: bool = False) -> str:
         if is_within(resolved, root):
             return str(resolved)
     return ""
+
+
+def harden_path(path: Path) -> bool:
+    """Best-effort owner-only permissions for a file or directory."""
+    mode = stat.S_IRWXU if path.is_dir() else stat.S_IRUSR | stat.S_IWUSR
+    try:
+        os.chmod(path, mode)
+        return True
+    except OSError:
+        return False
 
 
 def csv_safe(df: pd.DataFrame) -> pd.DataFrame:

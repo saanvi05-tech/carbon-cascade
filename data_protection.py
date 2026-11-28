@@ -12,8 +12,10 @@ import base64
 import hashlib
 import json
 import os
-import stat
 from pathlib import Path
+
+from config import get_setting
+from security_utils import harden_path
 
 APP_DIR = Path(__file__).resolve().parent
 PREFIX = "enc:v1:"
@@ -24,16 +26,11 @@ PROTECTED_FILES = (
 
 
 def _secret() -> str:
-    value = os.environ.get("CARBON_CASCADE_SECRET", "")
-    if not value:
-        try:
-            import streamlit as st
-            value = str(st.secrets.get("CARBON_CASCADE_SECRET", ""))
-        except Exception:
-            value = ""
-    if not value:
-        value = os.environ.get("CARBON_CASCADE_PASSWORD_HASH", "")
-    return str(value or "").strip()
+    # The legacy password-hash fallback is intentionally env-only; changing that
+    # would alter the decryption key for rows already written.
+    return get_setting("CARBON_CASCADE_SECRET") or get_setting(
+        "CARBON_CASCADE_PASSWORD_HASH", use_secrets=False
+    )
 
 
 def _cipher():
@@ -54,20 +51,11 @@ def encrypt_row(row: dict) -> str:
     return PREFIX + cipher.encrypt(payload).decode("ascii")
 
 
-def harden_file(path: Path) -> bool:
-    """Best-effort owner-only permissions (POSIX enforces, Windows is advisory)."""
-    try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-        return True
-    except OSError:
-        return False
-
-
 def harden_app_files() -> int:
     count = 0
     for name in PROTECTED_FILES:
         path = APP_DIR / name
-        if path.exists() and harden_file(path):
+        if path.exists() and harden_path(path):
             count += 1
     return count
 
@@ -78,7 +66,7 @@ def append_protected(path: Path, row: dict) -> bool:
     try:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(encrypt_row(row) + "\n")
-        harden_file(path)
+        harden_path(path)
         return True
     except (OSError, ValueError, RuntimeError):
         return False
@@ -109,9 +97,9 @@ def migrate_plaintext(path: Path) -> bool:
         try:
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-            harden_file(tmp)
+            harden_path(tmp)
             os.replace(tmp, path)
         except OSError:
             return False
-    harden_file(path)
+    harden_path(path)
     return changed

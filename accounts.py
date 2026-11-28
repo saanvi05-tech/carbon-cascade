@@ -18,6 +18,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from config import get_setting
+
 APP_DIR = Path(__file__).resolve().parent
 DB_PATH = APP_DIR / "accounts.db"
 HASH_PREFIX = "pbkdf2_sha256"
@@ -118,18 +120,6 @@ def validate_password(value: str, *, confirm: str | None = None) -> str:
     return password
 
 
-def _setting(name: str) -> str:
-    value = os.environ.get(name, "")
-    if value:
-        return str(value).strip()
-    try:
-        import streamlit as st
-        value = str(st.secrets.get(name, ""))
-    except Exception:
-        value = ""
-    return value.strip()
-
-
 def _row_to_user(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
@@ -152,15 +142,15 @@ def bootstrap_admin() -> None:
     with closing(connect()) as conn, conn:
         if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             return
-        stored = _setting("CARBON_CASCADE_PASSWORD_HASH")
-        legacy = _setting("CARBON_CASCADE_PASSWORD")
+        stored = get_setting("CARBON_CASCADE_PASSWORD_HASH")
+        legacy = get_setting("CARBON_CASCADE_PASSWORD")
         if stored and stored.startswith(HASH_PREFIX + "$"):
             password_hash = stored
         elif legacy:
             password_hash = hash_password(legacy)
         else:
             return
-        email = _setting("CARBON_CASCADE_ADMIN_EMAIL") or "admin@carbon-cascade.local"
+        email = get_setting("CARBON_CASCADE_ADMIN_EMAIL") or "admin@carbon-cascade.local"
         try:
             email = normalize_email(email)
         except ValueError:

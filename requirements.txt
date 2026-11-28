@@ -11,12 +11,8 @@ requests==2.34.2
 python-dotenv==1.2.4
 cryptography==50.0.2
 
-# Cloud inference
-google-genai==3.6.1
-
-# Local GPU telemetry and carbon helpers
+# Local GPU telemetry
 nvidia-ml-py==13.615.71
-codecarbon==3.3.3
 
 # Local inference worker API
 fastapi==0.165.0
