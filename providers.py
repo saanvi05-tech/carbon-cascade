@@ -4,12 +4,10 @@ from pathlib import Path
 
 import requests
 
-from config import get_setting
+from config import MAX_PROMPT_CHARS, get_setting
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().with_name(".env"))
-
-MAX_PROMPT_CHARS = 8_000
 
 
 def _secret(name):
@@ -17,8 +15,15 @@ def _secret(name):
     return get_setting(name) or None
 
 
-def _get_worker_setting(name):
-    return _secret(name)
+def _gemini_config():
+    """Read the optional Gemini settings once, without exposing either value."""
+    return _secret("GEMINI_API_KEY"), _secret("GEMINI_MODEL")
+
+
+def gemini_ready() -> bool:
+    """Return True when both Gemini settings exist, without exposing either value."""
+    key, model = _gemini_config()
+    return bool(key and model)
 
 
 def _clean_prompt(prompt):
@@ -32,8 +37,8 @@ def _clean_prompt(prompt):
 
 def run_local(prompt):
     prompt = _clean_prompt(prompt)
-    worker_url = _get_worker_setting("LOCAL_WORKER_URL")
-    worker_token = _get_worker_setting("CARBON_WORKER_TOKEN")
+    worker_url = _secret("LOCAL_WORKER_URL")
+    worker_token = _secret("CARBON_WORKER_TOKEN")
 
     if not worker_url or not worker_token:
         raise RuntimeError("Local worker URL or authentication token is missing.")
@@ -64,7 +69,36 @@ def run_local(prompt):
         "energy_wh": data.get("energy_wh"),
         "co2e_g": data.get("co2e_g"),
         "measurement_method": data.get("measurement_method"),
-        "average_gpu_power_w": data.get("average_gpu_power_w")
+        "average_gpu_power_w": data.get("average_gpu_power_w"),
+        "grid_intensity": data.get("grid_intensity"),
+    }
+
+
+def run_gemini(prompt):
+    """Call the configured Gemini model; energy and CO2e stay unmeasured (N/A)."""
+    prompt = _clean_prompt(prompt)
+    api_key, model = _gemini_config()
+    if not api_key or not model:
+        raise RuntimeError("Gemini API key or model is not configured.")
+
+    # Imported lazily so the dashboard still starts when the optional SDK is absent.
+    from google import genai
+
+    client = genai.Client(api_key=api_key)
+    start = time.perf_counter()
+    response = client.models.generate_content(model=model, contents=prompt)
+
+    return {
+        "answer": getattr(response, "text", None) or "",
+        "model": model,
+        "provider": "Gemini Cloud",
+        "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        "input_tokens": None,
+        "output_tokens": None,
+        "energy_wh": None,
+        "co2e_g": None,
+        "measurement_method": "Gemini API",
+        "average_gpu_power_w": None,
     }
 
 
@@ -94,7 +128,7 @@ def run_demo(prompt):
             "AI can help reduce traffic congestion by adapting signal timing to live demand, "
             "suggesting smoother routes and predicting bottlenecks before they form."
         )
-    elif "summar" in text:
+    elif "summary" in text or "summarize" in text:
         answer = (
             "Here is a concise local demo summary: the main idea is to keep inference local, "
             "avoid paid cloud calls and report measurements honestly whenever they exist."

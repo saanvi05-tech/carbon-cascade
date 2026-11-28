@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,13 @@ APP_DIR = Path(__file__).resolve().parent
 PREFIX = "enc:v1:"
 PROTECTED_FILES = (
     ".env", ".admin-password.txt", "accounts.db", "carbon_cascade.db",
-    "contact_messages.jsonl", "utm_log.jsonl",
+    "contact_messages.jsonl", "utm_log.jsonl", "prompt_cache.db",
 )
+
+
+def secret() -> str:
+    """Return the key material used for all user-data encryption."""
+    return _secret()
 
 
 def _secret() -> str:
@@ -49,6 +55,35 @@ def encrypt_row(row: dict) -> str:
         raise RuntimeError("No encryption secret is configured")
     payload = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return PREFIX + cipher.encrypt(payload).decode("ascii")
+
+
+def decrypt_row(value: str) -> dict:
+    """Reverse encrypt_row. Corrupt or unencrypted values raise, never guess."""
+    cipher = _cipher()
+    if cipher is None:
+        raise RuntimeError("No encryption secret is configured")
+    text = str(value or "")
+    if not text.startswith(PREFIX):
+        raise ValueError("Stored value is not an encrypted row")
+    payload = cipher.decrypt(text[len(PREFIX):].encode("ascii"))
+    row = json.loads(payload.decode("utf-8"))
+    if not isinstance(row, dict):
+        raise ValueError("Stored value is not a JSON object")
+    return row
+
+
+def prompt_fingerprint(prompt: str) -> str:
+    """Keyed prompt digest for receipts; never exposes the question or the key.
+
+    Returns N/A when no encryption secret is configured, because an unkeyed hash
+    of a short prompt is easy to guess with a dictionary attack.
+    """
+    secret = _secret()
+    if not secret:
+        return "N/A"
+    key = hashlib.sha256(f"cc-run-receipt-v1|{secret}".encode("utf-8")).digest()
+    text = str(prompt or "").strip().encode("utf-8")
+    return hmac.new(key, text, hashlib.sha256).hexdigest()
 
 
 def harden_app_files() -> int:

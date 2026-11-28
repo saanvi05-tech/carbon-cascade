@@ -1,5 +1,6 @@
 
 import logging
+import math
 import secrets
 import time
 from pathlib import Path
@@ -28,6 +29,39 @@ RATE_WINDOW = 60
 RATE_MAX = 30
 
 WORKER_TOKEN = get_setting("CARBON_WORKER_TOKEN", use_secrets=False) or None
+
+
+def _grid_intensity():
+    """Optional gCO2e/kWh factor. No value means CO2e stays N/A."""
+    raw = get_setting("CARBON_CASCADE_GRID_INTENSITY", use_secrets=False)
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logging.warning("Invalid grid intensity setting; CO2e will stay N/A")
+        return None
+    if not math.isfinite(value) or value < 0 or value > 2_000:
+        logging.warning("Grid intensity setting out of range; CO2e will stay N/A")
+        return None
+    return value
+
+
+GRID_INTENSITY = _grid_intensity()
+
+
+def co2e_from_energy(energy_wh):
+    """Convert measured GPU energy to CO2e using the configured grid factor."""
+    if energy_wh is None or GRID_INTENSITY is None:
+        return None
+    try:
+        wh = float(energy_wh)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(wh) or wh < 0:
+        return None
+    return round(wh / 1_000.0 * GRID_INTENSITY, 6)
+
 
 app = FastAPI(
     title="Carbon Cascade Local Worker",
@@ -158,7 +192,8 @@ def health():
             "status": "online",
             "provider": "Ollama",
             "model": LOCAL_MODEL,
-            "model_available": LOCAL_MODEL in models
+            "model_available": LOCAL_MODEL in models,
+            "co2e_intensity_configured": GRID_INTENSITY is not None,
         }
 
     except (requests.RequestException, KeyError, TypeError):
@@ -224,6 +259,7 @@ def infer(
             (time.perf_counter() - start) * 1000,
             2
         )
+        co2e_g = co2e_from_energy(energy_wh)
 
         return {
             "answer": data["message"]["content"],
@@ -234,7 +270,8 @@ def infer(
             "output_tokens": data.get("eval_count"),
             "energy_wh": energy_wh,
             "average_gpu_power_w": average_power,
-            "co2e_g": None,
+            "co2e_g": co2e_g,
+            "grid_intensity": GRID_INTENSITY if co2e_g is not None else None,
             "measurement_method": measurement_method
         }
 
