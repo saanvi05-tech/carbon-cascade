@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import os
 
+# Shared upper bound for prompt text stored in routing_logs.
+# The Playground applies a stricter UI limit; the worker accepts a larger request.
+MAX_PROMPT_CHARS = 8_000
+
 
 def get_setting(name: str, default: str = "", *, use_secrets: bool = True) -> str:
     """Return a trimmed setting, preferring the process environment."""

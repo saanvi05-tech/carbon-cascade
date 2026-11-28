@@ -23,6 +23,7 @@ Measurement rules enforced here
 from __future__ import annotations
 
 import html
+import json
 import logging
 import os
 import sqlite3
@@ -35,9 +36,15 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
+import data_protection
+import database as cc_db
+import prompt_cache
 import site_features as sf
+from config import get_setting
+from providers import gemini_ready
 from security_utils import APP_ROOT, csv_safe, safe_db_path
 
 # --------------------------------------------------------------------------- #
@@ -52,20 +59,20 @@ st.set_page_config(
 )
 
 C = {
-    "bg": "#F5F3EA",
+    "bg": "#F2F5F3",
     "panel": "#FFFFFF",
-    "line": "#D9E0D7",
-    "text": "#253B37",
-    "secondary": "#66776C",
-    "green": "#829B87",
-    "cyan": "#BFD4D8",
-    "blue": "#E8E1F2",
-    "amber": "#DDE8DC",
-    "red": "#253B37",
-    "grey": "#D9E0D7",
+    "line": "#D5DDD8",
+    "text": "#17342C",
+    "secondary": "#65746B",
+    "green": "#123A31",
+    "cyan": "#46A8E8",
+    "blue": "#C06642",
+    "amber": "#F0A93C",
+    "red": "#C06642",
+    "grey": "#D5DDD8",
 }
 
-CHART_COLORS = [C["text"], C["green"], C["cyan"], C["blue"], C["secondary"]]
+CHART_COLORS = [C["green"], C["cyan"], C["blue"], C["amber"], C["secondary"]]
 
 REPO_URL = "https://github.com/saanvi05-tech/carbon-cascade"
 ISSUES_URL = f"{REPO_URL}/issues"
@@ -75,6 +82,8 @@ CLOUD = "Cloud Gemini"
 UNKNOWN = "Unknown"
 FAILED_STATUS = "Failed"
 SUCCESS_STATUSES = ("Success", "Fallback", "Escalated")
+INFERENCE_STATUSES = ("Success", "Escalated")
+NON_INFERENCE_PROVIDERS = {"local demo", "unavailable", "prompt cache", "none"}
 TIER_COLORS = {LOCAL: C["green"], CLOUD: C["cyan"], UNKNOWN: C["grey"]}
 COMPLEXITY_ORDER = ["Simple", "Moderate", "Complex", "Unknown"]
 COMPLEXITY_COLORS = {
@@ -87,7 +96,8 @@ COMPLEXITY_COLORS = {
 EXPECTED_COLS = [
     "id", "timestamp", "prompt", "complexity", "selected_model", "provider",
     "latency_ms", "energy_wh", "co2e_g", "escalated", "quality_check",
-    "routing_reason", "request_status", "error_message", "measurement_method",
+    "quality_reason", "routing_reason", "request_status", "error_message", "measurement_method",
+    "grid_intensity",
 ]
 
 PAGES = [
@@ -117,59 +127,100 @@ METHODOLOGY = [
     "Cloud (Gemini) energy is not measured and not estimated. It is shown as N/A.",
     "CO₂e is displayed exactly as recorded in the database. This dashboard does "
     "not calculate or infer it, and totals are partial when some rows have no value.",
+    "When the local worker has a configured grid intensity (gCO₂e/kWh), it records "
+    "CO₂e from measured NVML energy and stores the factor used with each row. It is "
+    "an estimate based on that factor, not a direct measurement; without it CO₂e "
+    "stays N/A.",
     "Energy per request is only meaningful when the monitoring window covered a "
     "single request. Concurrent requests share one window.",
     "Average GPU power is total measured energy divided by total latency of the "
     "same requests, so it describes the monitoring windows, not an idle baseline.",
+    "Latency figures use completed inference calls only. Demo, cache, unknown and "
+    "failed rows are excluded because they are not model inference.",
+    "Median and p95 latency are shown next to the average: a single slow cloud call "
+    "can dominate the mean, but not the typical experience.",
+    "The exact-prompt cache stores only a keyed hash of the question and an "
+    "encrypted answer. Cache hits are logged separately and never billed as inference.",
+    "Run receipts include the logged request id and a keyed prompt fingerprint, "
+    "never the question text. They can be downloaded as JSON for verification.",
+    "Cloud Gemini requires an explicit cost acknowledgement on every browser "
+    "session, and an optional daily cap can stop further cloud runs.",
 ]
 
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=Inter+Tight:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap');
 
 :root {
-  --ink: #253B37;
-  --canvas: #F5F3EA;
+  /* Approved semantic palette - forest leads, the rest are accents */
+  --forest: #123A31;
+  --forest-deep: #0D2B24;
+  --terra: #C06642;
+  --sky: #46A8E8;
+  --amber: #F0A93C;
+  --forest-wash: #E7EFEA;
+  --sky-wash: #E6F3FB;
+  --terra-wash: #F8E7DE;
+  --amber-wash: #FDF1D9;
+
+  /* Legacy token names keep every component consistent without a rewrite */
+  --ink: var(--forest);
+  --canvas: #F2F5F3;
   --surface: #FFFFFF;
-  --sage: #DDE8DC;
-  --mist: #BFD4D8;
-  --lavender: #E8E1F2;
-  --line: #D9E0D7;
-  --moss: #829B87;
-  --text: #253B37;
-  --secondary: #66776C;
-  --caption: #5C6E63;
+  --sage: var(--forest-wash);
+  --mist: #BFE7FA;
+  --lavender: var(--amber-wash);
+  --line: #D5DDD8;
+  --moss: var(--forest);
+  --text: #17342C;
+  --secondary: #65746B;
+  --caption: #65746B;
   --white: #FFFFFF;
-  --local: #829B87;
-  --bad: #253B37;
-  --sans: 'Inter Tight', system-ui, sans-serif;
+  --local: var(--forest);
+  --bad: var(--terra);
+
+  --sans: 'Fira Sans', system-ui, sans-serif;
   --serif: 'Instrument Serif', Georgia, serif;
-  --mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --mono: 'Fira Code', ui-monospace, monospace;
+
+  /* Modular type scale */
+  --fs-micro: 11px;
+  --fs-small: 13px;
+  --fs-body: 15px;
+  --fs-lede: 16px;
+  --fs-title: 17px;
+  --fs-card-title: 24px;
+  --fs-value: 32px;
+  --fs-display: 46px;
+
   --ease: cubic-bezier(.22, 1, .36, 1);
+  --head-actions-width: 236px;
   --radius: 4px;
   --radius-sm: 2px;
-  --wash: rgba(37, 59, 55, .025);
+  --wash: rgba(18, 58, 49, .04);
 }
 
 html, main.stMain { scroll-behavior: smooth; scroll-padding-top: 108px; }
 .stApp :is(h1, h2, h3) { scroll-margin-top: 108px; }
 html, body { overflow-x: hidden; }
 .stApp, .stApp *, .stApp *::before, .stApp *::after { box-sizing: border-box; }
-.stApp { color: var(--text); font-family: var(--sans); background: var(--canvas); counter-reset: sec; }
+.stApp { color: var(--text); font-family: var(--sans); font-size: var(--fs-body);
+  background: var(--canvas); counter-reset: sec; }
 .stApp p, .stApp label, .stApp input, .stApp textarea, .stApp button,
 .stApp select, .stApp li, .stApp a,
 .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6 { font-family: var(--sans); }
+.stApp p { line-height: 1.6; }
 .stApp [data-testid="stCaptionContainer"] { opacity: 1; }
 .stApp [data-testid="stCaptionContainer"] p { color: var(--caption); }
-.stApp :is(code, pre, kbd, .kpi-label, .kpi-value, .kpi-delta,
-  .tag, .stage .row b, .page-meta, .page-eyebrow, .db-chip,
-  .head-status, .nav-item i, .share-row b,
-  .lead-label, .lead-value, .lead-sub, .panel-note, .chart-axis, .legend,
-  .dark-value, .dark-copy, .split-row, .flow-step) {
+.stApp :is(code, pre, kbd, .kpi-label, .kpi-value, .kpi-delta, .tag,
+  .stage .row b, .page-meta, .page-eyebrow, .db-chip, .head-status,
+  .nav-item i, .share-row b, .lead-label, .lead-value, .lead-sub,
+  .panel-note, .chart-axis, .legend, .dark-value, .dark-copy,
+  .split-row, .flow-step) {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
-::selection { background: rgba(37, 59, 55, .14); color: var(--text); }
+::selection { background: var(--sky-wash); color: var(--forest); }
 
 /* Streamlit chrome ------------------------------------------------------- */
 [data-testid="stHeader"] {
@@ -191,25 +242,28 @@ html, body { overflow-x: hidden; }
 footer { visibility: hidden; }
 .stApp :focus-visible, .stApp a:focus-visible, .stApp button:focus-visible,
 .stApp input:focus-visible, .stApp select:focus-visible {
-  outline: 2px solid var(--ink); outline-offset: 3px; border-radius: var(--radius-sm);
+  outline: 2px solid var(--sky); outline-offset: 3px; border-radius: var(--radius-sm);
 }
 
 /* Top rail --------------------------------------------------------------- */
-.stApp .stElementContainer:has(.site-head) { position: sticky; top: 0; z-index: 100; }
+.stApp .st-key-sitehead { position: sticky; top: 0; z-index: 100; }
 .site-head {
   display: grid;
-  grid-template-columns: minmax(210px, 1fr) auto auto;
+  grid-template-columns: auto 1fr auto;
+  grid-template-rows: auto auto;
   align-items: center;
   position: relative;
-  gap: 20px;
+  column-gap: 20px;
+  row-gap: 12px;
   box-sizing: border-box;
-  min-height: 76px;
-  padding: 14px 0;
+  padding: 12px 0;
   border-bottom: 1px solid var(--line);
   background: var(--canvas);
 }
 .brand {
-  display: inline-flex; align-items: center; gap: 11px; min-width: 0;
+  grid-column: 1; grid-row: 1; justify-self: start;
+  display: inline-flex; align-items: center; gap: 11px; width: auto; min-width: 0;
+  padding-right: 18px; border-right: 1px solid var(--line);
   color: var(--text); text-decoration: none;
 }
 .stApp .brand-mark-frame {
@@ -218,88 +272,115 @@ footer { visibility: hidden; }
   width: 32px; height: 32px; flex: 0 0 32px;
   border: 1px solid var(--ink); border-radius: var(--radius-sm); background: var(--ink);
   color: var(--canvas); font-family: var(--mono); font-size: 11px; font-weight: 600;
-  letter-spacing: -.06em; box-shadow: 2px 2px 0 var(--sage);
+  letter-spacing: -.06em; box-shadow: 2px 2px 0 var(--terra);
   transition: box-shadow 160ms var(--ease), transform 160ms var(--ease);
 }
 .brand-mark-frame::after {
   content: ""; position: absolute; right: 4px; bottom: 4px;
   width: 4px; height: 4px; border: 1px solid var(--canvas);
-  border-radius: 1px; background: var(--sage);
+  border-radius: 1px; background: var(--terra);
 }
-.brand:hover .brand-mark-frame { transform: translateY(-1px); box-shadow: 3px 3px 0 var(--sage); }
+.brand:hover .brand-mark-frame { transform: translateY(-1px); box-shadow: 3px 3px 0 var(--terra); }
 .brand-copy { min-width: 0; }
-.brand-title { display: block; font-size: 12px; font-weight: 600; line-height: 16px;
-  letter-spacing: .14em; text-transform: uppercase; }
-.brand-sub { display: block; margin-top: 2px; color: var(--text);
-  font-family: var(--mono); font-size: 9px; line-height: 13px; letter-spacing: .1em;
+.brand-title { display: block; font-size: 13px; font-weight: 600; line-height: 17px;
+  letter-spacing: .13em; text-transform: uppercase; }
+.brand-sub { display: block; margin-top: 2px; color: var(--secondary);
+  font-family: var(--mono); font-size: 11px; line-height: 14px; letter-spacing: .08em;
   text-transform: uppercase; }
 .nav {
+  grid-column: 1 / -1; grid-row: 2;
   display: flex; align-items: center; gap: 2px; min-width: 0;
-  padding: 2px; overflow-x: auto; scrollbar-width: none;
+  min-height: 42px; padding: 0; overflow-x: auto; scrollbar-width: none;
   scroll-snap-type: x proximity;
 }
 .nav::-webkit-scrollbar { display: none; }
+.nav-label {
+  flex: 0 0 auto; margin-right: 8px; padding: 0 12px 0 2px;
+  border-right: 1px solid var(--line); color: var(--secondary);
+  font: 600 var(--fs-micro) var(--mono); letter-spacing: .1em; line-height: 15px;
+  text-transform: uppercase; white-space: nowrap;
+}
 .nav-item {
   position: relative; display: inline-flex; align-items: center; gap: 7px;
-  min-height: 40px; padding: 8px 10px; border: 1px solid transparent;
+  min-height: 36px; padding: 6px 10px; border: 1px solid transparent;
   border-radius: var(--radius-sm); color: var(--text);
-  font-size: 12px; line-height: 16px; white-space: nowrap; text-decoration: none;
+  font-size: var(--fs-small); line-height: 18px; white-space: nowrap; text-decoration: none;
   scroll-snap-align: start;
   transition: color 160ms var(--ease), background-color 160ms var(--ease),
     border-color 160ms var(--ease), transform 160ms var(--ease);
 }
-.nav-item i { display: inline-block; width: 5px; height: 5px; flex: 0 0 5px;
+.nav-item i { display: inline-block; width: 4px; height: 4px; flex: 0 0 4px;
   border-radius: 50%; background: var(--line);
   transition: background-color 160ms var(--ease), transform 160ms var(--ease); }
 .nav-item span { position: relative; }
 .nav-item span::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: -3px; height: 1px;
+  content: ""; position: absolute; left: 0; right: 0; bottom: -5px; height: 1px;
   background: var(--ink); transform: scaleX(0); transform-origin: left;
   transition: transform 180ms var(--ease);
 }
 .nav-item:hover { color: var(--text); background: var(--surface); border-color: var(--line);
   transform: translateY(-1px); }
-.nav-item:hover i, .nav-item.is-active i { background: var(--ink); transform: scale(1.25); }
+.nav-item:hover i, .nav-item.is-active i { background: var(--sky); transform: scale(1.25); }
 .nav-item:hover span::after, .nav-item.is-active span::after { transform: scaleX(1); }
 .nav-item:focus-visible { outline-offset: -3px; }
-.nav-item.is-active { color: var(--text); background: var(--sage);
-  border-color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 0 var(--ink); }
+.nav-item.is-active { color: var(--forest); background: var(--surface);
+  border-color: var(--line); font-weight: 600; box-shadow: inset 0 -2px 0 var(--sky); }
 .head-status {
-  display: inline-flex; align-items: center; gap: 7px; padding: 6px 9px;
-  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
-  color: var(--text); font-family: var(--mono); font-size: 10px;
-  line-height: 14px; letter-spacing: .06em; white-space: nowrap;
+  grid-column: 2; grid-row: 1; justify-self: start;
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
+  border: 1px solid #CDE7F8; border-radius: 999px; background: var(--sky-wash);
+  color: var(--secondary); font-family: var(--mono); font-size: var(--fs-micro);
+  line-height: 15px; letter-spacing: .05em; white-space: nowrap;
 }
-.head-status i { width: 5px; height: 5px; border-radius: 50%; background: var(--ink); }
-.head-status b { color: var(--text); font-weight: 600; }
+.head-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--sky);
+  box-shadow: 0 0 0 3px rgba(70, 168, 232, .18); }
+.head-status b { color: #17627F; font-weight: 600; }
+.head-action-slot { grid-column: 3; grid-row: 1; display: block;
+  width: var(--head-actions-width); height: 42px; }
+.st-key-sitehead .st-key-headactions {
+  position: absolute; top: 12px; right: 0; z-index: 120;
+  display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+  width: var(--head-actions-width) !important; height: 42px;
+  padding: 3px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--surface); box-shadow: 0 2px 8px rgba(18, 58, 49, .06);
+  pointer-events: none;
+}
+.st-key-headactions > div, .st-key-headactions > div > div {
+  flex: 0 0 auto !important; width: auto !important; pointer-events: auto;
+}
+/* The portal is anchored to the trigger, so pull it back to the header edge. */
+[data-testid="stPopoverBody"][aria-label="Search"] {
+  translate: calc(var(--head-actions-width) - 340px) 0 !important;
+}
 .stApp .nav-cta {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  min-height: 40px; margin-left: 4px; padding: 8px 12px;
+  min-height: 36px; margin-left: auto; padding: 7px 11px;
   border: 1px solid var(--ink); border-radius: var(--radius-sm); background: var(--ink);
-  color: var(--canvas); font-family: var(--mono); font-size: 10px; font-weight: 600;
-  letter-spacing: .08em; line-height: 14px; text-decoration: none; text-transform: uppercase;
-  white-space: nowrap; scroll-snap-align: start;
+  color: var(--canvas); font-family: var(--mono); font-size: var(--fs-micro); font-weight: 600;
+  letter-spacing: .08em; line-height: 15px; text-decoration: none; text-transform: uppercase;
+  white-space: nowrap; scroll-snap-align: end;
   transition: background-color 160ms var(--ease), border-color 160ms var(--ease),
     color 160ms var(--ease), transform 160ms var(--ease), box-shadow 160ms var(--ease);
 }
-.nav-cta::after { content: "→"; font-family: var(--sans); font-size: 14px; line-height: 1;
-  transition: transform 180ms var(--ease); }
-.stApp .nav-cta:hover { background: var(--secondary); border-color: var(--secondary);
-  color: var(--white); transform: translateY(-1px); box-shadow: 0 5px 14px rgba(37, 59, 55, .16); }
-.nav-cta:hover::after { transform: translateX(2px); }
+.nav-cta::after { content: ""; width: 7px; height: 7px; flex: 0 0 7px;
+  border-top: 1.5px solid currentColor; border-right: 1.5px solid currentColor;
+  transform: rotate(45deg); transition: transform 180ms var(--ease); }
+.stApp .nav-cta:hover { background: var(--forest); border-color: var(--forest);
+  color: var(--white); transform: translateY(-1px); box-shadow: 0 5px 14px rgba(18, 58, 49, .20); }
+.nav-cta:hover::after { transform: translate(2px, -2px); }
 .nav-cta:focus-visible { outline-offset: 2px; }
 
-.mobile-nav { display: none; }
+.mobile-nav { grid-column: 1 / -1; grid-row: 2; display: none; }
 .menu-toggle {
   display: inline-flex; align-items: center; gap: 9px; min-height: 40px; padding: 8px 11px;
   border: 1px solid var(--ink); border-radius: var(--radius-sm); background: var(--ink);
-  color: var(--canvas); font-family: var(--mono); font-size: 10px; font-weight: 600;
-  letter-spacing: .08em; line-height: 14px; text-transform: uppercase; cursor: pointer;
+  color: var(--canvas); font-family: var(--mono); font-size: var(--fs-micro); font-weight: 600;
+  letter-spacing: .08em; line-height: 15px; text-transform: uppercase; cursor: pointer;
   list-style: none; transition: background-color 160ms var(--ease), transform 160ms var(--ease);
 }
 .menu-toggle::-webkit-details-marker { display: none; }
 .menu-toggle::marker { content: ""; }
-.menu-toggle:hover { background: var(--secondary); transform: translateY(-1px); }
+.menu-toggle:hover { background: var(--forest); transform: translateY(-1px); }
 .menu-label::after { content: "Menu"; }
 .mobile-nav[open] .menu-label::after { content: "Close"; }
 .menu-icon { display: grid; gap: 3px; width: 14px; flex: 0 0 14px; }
@@ -311,48 +392,71 @@ footer { visibility: hidden; }
 .mobile-panel {
   position: absolute; top: calc(100% + 1px); left: 0; right: 0; z-index: 110;
   padding: 8px; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--surface); box-shadow: 0 18px 44px rgba(37, 59, 55, .16);
+  background: var(--surface); box-shadow: 0 18px 44px rgba(18, 58, 49, .16);
   animation: cc-in 160ms var(--ease) backwards;
 }
 .mobile-panel .nav { display: grid; grid-template-columns: 1fr; width: 100%;
-  gap: 2px; padding: 0; overflow: visible; scroll-snap-type: none; }
-.mobile-panel .nav-item { width: 100%; min-height: 42px; }
+  gap: 2px; min-height: 0; padding: 0; overflow: visible; scroll-snap-type: none; }
+.mobile-panel .nav-label { display: none; }
+.mobile-panel .nav-item { width: 100%; min-height: 42px; font-size: var(--fs-small); }
 .mobile-panel .nav-cta { width: 100%; justify-content: space-between; margin: 4px 0 0; }
 
-/* Data bar and controls -------------------------------------------------- */
-.databar { display: flex; align-items: center; gap: 10px; min-height: 52px;
-  border-bottom: 1px solid var(--line); }
-.databar > div { flex: 0 0 auto; }
+/* Header actions and data controls --------------------------------------- */
+.st-key-headactions button,
+.st-key-headactions [data-testid="stButton"] button {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px !important;
+  min-height: 32px !important; padding: 0 10px !important; border-radius: 2px;
+  font-size: 12px; font-weight: 600; box-shadow: none;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease),
+    box-shadow 140ms var(--ease), transform 140ms var(--ease); }
+.st-key-navsearch button { border: 1px solid var(--line) !important;
+  background: var(--canvas) !important; color: var(--text) !important; }
+.st-key-navsearch button:hover,
+.st-key-navsearch button[aria-expanded="true"] {
+  border-color: var(--sky) !important; background: var(--sky-wash) !important; color: var(--forest) !important; }
+.st-key-navtools button { border: 1px solid var(--ink) !important;
+  background: var(--ink) !important; color: var(--canvas) !important; }
+.st-key-navtools button:hover { background: var(--forest) !important;
+  border-color: var(--forest) !important; color: var(--white) !important; transform: none;
+  box-shadow: 0 3px 10px rgba(18, 58, 49, .18); }
+.st-key-headactions button p { color: inherit !important; font-size: inherit; font-weight: 600; }
+.st-key-databar { display: flex; align-items: center; gap: 10px; min-height: 54px;
+  padding: 8px 0 10px; border-bottom: 1px solid var(--line); }
+.st-key-databar > div { flex: 0 0 auto !important; width: auto !important; }
+.st-key-databar > div:has(.databar-spacer) { flex: 1 1 auto !important; min-width: 12px; }
+.databar-label { flex: 0 0 auto; padding-right: 12px; border-right: 1px solid var(--line);
+  color: var(--secondary); font: 600 var(--fs-micro) var(--mono); letter-spacing: .1em;
+  line-height: 15px; text-transform: uppercase; white-space: nowrap; }
 .databar-spacer { flex: 1 1 auto !important; min-width: 12px; }
-.db-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 10px;
-  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
-  color: var(--text); font-size: 10px; letter-spacing: .06em; white-space: nowrap; }
-.db-chip i { width: 5px; height: 5px; border-radius: 50%; background: var(--ink); }
+.db-chip { display: inline-flex; align-items: center; gap: 8px; padding: 0;
+  border: 0; background: transparent; color: var(--text); font-size: 12px;
+  letter-spacing: .06em; white-space: nowrap; }
+.db-chip i { width: 5px; height: 5px; border-radius: 50%; background: var(--moss); }
 .db-chip b { color: var(--text); font-weight: 600; }
 .db-chip span { color: var(--moss); }
-.databar [data-testid="stPopoverButton"] button,
-.databar [data-testid="stButton"] button,
-.databar [data-testid="stBaseButton-secondary"] {
-  min-height: 38px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
+.st-key-databar button,
+.st-key-databar [data-testid="stButton"] button,
+.st-key-databar [data-testid="stBaseButton-secondary"] {
+  min-height: 34px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
   background: var(--ink); color: var(--white); font-size: 12px;
-  font-weight: 600; box-shadow: 0 1px 2px rgba(37, 59, 55, .12);
+  font-weight: 600; box-shadow: 0 1px 2px rgba(18, 58, 49, .12);
   transition: background-color 140ms var(--ease), border-color 140ms var(--ease),
     box-shadow 140ms var(--ease); }
-.databar [data-testid="stPopoverButton"] button:hover,
-.databar [data-testid="stButton"] button:hover,
-.databar [data-testid="stBaseButton-secondary"]:hover {
-  background: var(--secondary); border-color: var(--secondary); color: var(--white);
-  box-shadow: 0 4px 12px rgba(37, 59, 55, .12); }
-.databar [data-testid="stPopoverButton"] button p,
-.databar [data-testid="stButton"] button p,
-.databar [data-testid="stBaseButton-secondary"] p { color: var(--white); font-weight: 600; }
-.databar [data-testid="stLinkButton"] a {
-  display: inline-flex; align-items: center; min-height: 38px; padding: 0 12px;
+.st-key-databar button:hover,
+.st-key-databar [data-testid="stButton"] button:hover,
+.st-key-databar [data-testid="stBaseButton-secondary"]:hover {
+  background: var(--forest); border-color: var(--forest); color: var(--white);
+  box-shadow: 0 4px 12px rgba(18, 58, 49, .18); }
+.st-key-databar button p,
+.st-key-databar [data-testid="stButton"] button p,
+.st-key-databar [data-testid="stBaseButton-secondary"] p { color: var(--white); font-weight: 600; }
+.st-key-databar [data-testid="stLinkButton"] a {
+  display: inline-flex; align-items: center; min-height: 34px; padding: 0 11px;
   border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
-  color: var(--text) !important; font-size: 12px; text-decoration: none !important;
+  color: var(--text) !important; font-size: var(--fs-small); text-decoration: none !important;
   transition: color 140ms var(--ease), border-color 140ms var(--ease),
     background-color 140ms var(--ease); }
-.databar [data-testid="stLinkButton"] a:hover { color: var(--text) !important;
+.st-key-databar [data-testid="stLinkButton"] a:hover { color: var(--text) !important;
   border-color: var(--ink); background: var(--sage); }
 .context-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
   min-height: 36px; margin-top: 8px; padding: 8px 12px;
@@ -370,22 +474,22 @@ footer { visibility: hidden; }
 [data-testid="stPopover"] [data-testid="stTextInputField"] input,
 [data-testid="stPopover"] [data-testid="stNumberInputField"] { color: var(--text); }
 [data-testid="stPopover"] [data-testid="stWidgetLabel"] p { color: var(--text);
-  font-family: var(--mono); font-size: 10px; letter-spacing: .06em; }
-[data-testid="stWidgetLabel"] p { color: var(--text); font-size: 12px; }
+  font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .06em; }
+[data-testid="stWidgetLabel"] p { color: var(--text); font-size: var(--fs-small); }
 
 /* Buttons elsewhere ------------------------------------------------------ */
 .stApp [data-testid="stBaseButton-primary"] {
   min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
-  background: var(--ink); color: var(--white); box-shadow: 0 1px 2px rgba(37, 59, 55, .12); }
+  background: var(--ink); color: var(--white); box-shadow: 0 1px 2px rgba(18, 58, 49, .12); }
 .stApp [data-testid="stBaseButton-primary"] p { color: var(--white); font-weight: 600; }
-.stApp [data-testid="stBaseButton-primary"]:hover { background: var(--secondary);
-  border-color: var(--secondary); }
+.stApp [data-testid="stBaseButton-primary"]:hover { background: var(--forest-deep);
+  border-color: var(--forest-deep); }
 .stApp [data-testid="stBaseButton-secondary"] {
   min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
   background: var(--ink); color: var(--white); }
 .stApp [data-testid="stBaseButton-secondary"] p { color: var(--white); font-weight: 600; }
-.stApp [data-testid="stBaseButton-secondary"]:hover { background: var(--secondary);
-  border-color: var(--secondary); }
+.stApp [data-testid="stBaseButton-secondary"]:hover { background: var(--forest-deep);
+  border-color: var(--forest-deep); }
 .stApp [data-testid="stDownloadButton"] button {
   min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
   background: var(--ink); color: var(--white); }
@@ -409,9 +513,9 @@ footer { visibility: hidden; }
 .stApp [data-testid="stDataFrame"] [role="columnheader"] {
   background: var(--sage); color: var(--text);
   font-family: var(--sans); font-weight: 600; letter-spacing: .06em;
-  font-size: 10px; text-transform: uppercase; font-variant-numeric: tabular-nums; }
+  font-size: var(--fs-micro); text-transform: uppercase; font-variant-numeric: tabular-nums; }
 .stApp [data-testid="stDataFrame"] [role="gridcell"] { color: var(--text);
-  font-size: 12px; font-variant-numeric: tabular-nums; }
+  font-size: var(--fs-small); font-variant-numeric: tabular-nums; }
 .stApp [data-testid="stDataFrame"] tbody tr:nth-child(even) [role="gridcell"] {
   background: var(--wash); }
 .stApp [data-testid="stDataFrame"] tbody tr:hover [role="gridcell"] {
@@ -435,23 +539,23 @@ footer { visibility: hidden; }
   border-radius: var(--radius); overflow: hidden; }
 .lead { padding: 14px 16px; background: var(--surface); }
 .lead.primary-cell { background: var(--sage); }
-.lead-label { color: var(--text); font-size: 9px; line-height: 13px;
-  letter-spacing: .12em; text-transform: uppercase; }
-.lead-value { margin-top: 7px; color: var(--text); font-size: 27px; font-weight: 600;
-  line-height: 30px; letter-spacing: -.04em; }
-.lead-value small { font-size: 11px; font-weight: 500; color: var(--text);
+.lead-label { color: var(--secondary); font-size: var(--fs-micro); line-height: 15px;
+  letter-spacing: .1em; text-transform: uppercase; }
+.lead-value { margin-top: 8px; color: var(--forest); font-size: var(--fs-value); font-weight: 600;
+  line-height: 34px; letter-spacing: -.035em; }
+.lead-value small { font-size: var(--fs-small); font-weight: 500; color: var(--secondary);
   letter-spacing: 0; }
-.lead-sub { margin-top: 4px; color: var(--text); font-size: 10px; line-height: 14px; }
+.lead-sub { margin-top: 5px; color: var(--secondary); font-size: var(--fs-small); line-height: 18px; }
 .panel { padding: 16px 18px; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--surface); }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between;
   gap: 16px; margin-bottom: 12px; }
-.eyebrow { color: var(--text); font-family: var(--mono); font-size: 9px;
-  line-height: 13px; letter-spacing: .13em; text-transform: uppercase; }
-.panel-title { margin: 5px 0 0; font-size: 16px; font-weight: 600;
-  line-height: 21px; letter-spacing: -.02em; }
+.eyebrow { color: var(--terra); font-family: var(--mono); font-size: var(--fs-micro);
+  line-height: 15px; letter-spacing: .1em; text-transform: uppercase; }
+.panel-title { margin: 5px 0 0; font-size: var(--fs-title); font-weight: 600;
+  line-height: 23px; letter-spacing: -.02em; }
 .panel-title em { font-family: var(--serif); font-weight: 400; font-style: italic; }
-.panel-note { color: var(--text); font-size: 10px; white-space: nowrap; }
+.panel-note { color: var(--secondary); font-size: var(--fs-small); white-space: nowrap; }
 .chart-panel { padding-bottom: 12px; }
 .chart-grid { position: relative; height: 200px; border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line); }
@@ -463,29 +567,29 @@ footer { visibility: hidden; }
 .bar.local { background: var(--local); }
 .bar.cloud { background: var(--lavender); }
 .chart-axis { display: flex; justify-content: space-between; margin-top: 8px;
-  color: var(--text); font-size: 9px; letter-spacing: .06em; }
+  color: var(--secondary); font-size: var(--fs-micro); letter-spacing: .05em; }
 .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px;
-  color: var(--text); font-size: 10px; }
+  color: var(--secondary); font-size: var(--fs-small); }
 .legend i { display: inline-block; width: 6px; height: 6px; margin-right: 6px;
   border-radius: 50%; vertical-align: 1px; }
 .dark-panel { padding: 18px; border: 1px solid var(--ink); border-radius: var(--radius);
   background: var(--ink); color: var(--canvas); }
 .dark-panel .eyebrow { color: var(--mist); }
-.dark-value { margin: 12px 0 4px; color: var(--canvas); font-size: 40px; font-weight: 600;
-  line-height: 1; letter-spacing: -.05em; }
-.dark-value small { font-size: 16px; color: var(--mist); }
-.dark-copy { color: var(--mist); font-size: 11px; line-height: 17px; }
+.dark-value { margin: 10px 0 4px; color: var(--canvas); font-size: var(--fs-value); font-weight: 600;
+  line-height: 1; letter-spacing: -.035em; }
+.dark-value small { font-size: var(--fs-small); color: var(--mist); }
+.dark-copy { color: var(--mist); font-size: var(--fs-small); line-height: 19px; }
 .split { display: grid; gap: 8px; margin-top: 16px; }
 .split-row { display: grid; grid-template-columns: 66px 1fr 44px; gap: 9px;
-  align-items: center; color: var(--mist); font-size: 10px; }
+  align-items: center; color: var(--mist); font-size: var(--fs-micro); }
 .split-row b { color: var(--canvas); font-weight: 600; text-align: right; }
 .split-track { height: 4px; overflow: hidden; border-radius: 2px;
-  background: rgba(245, 243, 234, .18); }
-.split-track i { display: block; height: 100%; border-radius: 2px; background: var(--mist); }
+  background: rgba(18, 58, 49, .18); }
+.split-track i { display: block; height: 100%; border-radius: 2px; background: var(--sky); }
 .flow-panel { padding: 16px 18px; }
 .flow-step { display: grid; grid-template-columns: 14px 1fr auto; gap: 10px;
-  align-items: center; min-height: 34px; border-bottom: 1px solid var(--line);
-  font-size: 11px; }
+  align-items: center; min-height: 36px; border-bottom: 1px solid var(--line);
+  font-size: var(--fs-small); }
 .flow-step:last-child { border-bottom: 0; }
 .flow-step .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--moss); }
 .flow-step b { color: var(--text); font-weight: 600; }
@@ -494,54 +598,55 @@ footer { visibility: hidden; }
 
 /* Page header and sections ---------------------------------------------- */
 .page-head { margin: 20px 0 6px; }
-.page-eyebrow { display: flex; align-items: center; gap: 12px; color: var(--text);
-  font-size: 10px; line-height: 14px; letter-spacing: .1em; text-transform: uppercase; }
-.page-eyebrow b { color: var(--ink); font-weight: 600; }
+.page-eyebrow { display: flex; align-items: center; gap: 12px; color: var(--secondary);
+  font-size: var(--fs-micro); line-height: 15px; letter-spacing: .1em; text-transform: uppercase; }
+.page-eyebrow b { color: var(--terra); font-weight: 600; }
 .page-eyebrow i { flex: 1 1 auto; height: 1px; background: var(--line); }
 .page-title-row { display: flex; align-items: baseline; justify-content: space-between;
-  gap: 20px; margin-top: 8px; }
-.page-head h1 { margin: 0; font-size: 30px; font-weight: 600; line-height: 1.1;
-  letter-spacing: -.025em; }
+  gap: 24px; margin-top: 10px; }
+.page-head h1 { margin: 0; max-width: 24ch; color: var(--forest);
+  font-family: var(--serif); font-size: var(--fs-display); font-weight: 400; line-height: 1.06;
+  letter-spacing: -.02em; text-wrap: balance; }
 .page-meta { padding: 6px 9px; border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--surface); color: var(--text); font-size: 9px;
+  background: var(--surface); color: var(--secondary); font-size: var(--fs-micro);
   letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
-.page-head p { margin: 6px 0 0; max-width: 76ch; color: var(--text);
-  font-size: 13px; line-height: 20px; }
+.page-head p { margin: 8px 0 0; max-width: 76ch; color: var(--secondary);
+  font-size: var(--fs-lede); line-height: 1.6; }
 .sec { counter-increment: sec; display: grid;
   grid-template-columns: 36px minmax(0, 1fr); gap: 10px; align-items: start;
   margin: 24px 0 10px; }
 .sec::before { content: counter(sec, decimal-leading-zero); padding-top: 4px;
-  color: var(--ink); font-family: var(--mono); font-size: 10px; letter-spacing: .06em; }
-.sec h2 { grid-column: 2; margin: 0; font-size: 17px; font-weight: 600;
-  line-height: 22px; letter-spacing: -.015em; }
-.sec p { grid-column: 2; margin: 3px 0 0; color: var(--text);
-  font-size: 12px; line-height: 18px; }
+  color: var(--terra); font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .06em; }
+.sec h2 { grid-column: 2; margin: 0; font-size: var(--fs-title); font-weight: 600;
+  line-height: 23px; letter-spacing: -.015em; }
+.sec p { grid-column: 2; margin: 4px 0 0; color: var(--secondary);
+  font-size: var(--fs-small); line-height: 20px; }
 
 /* KPI band --------------------------------------------------------------- */
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 1px; margin: 10px 0 20px; border: 1px solid var(--ink);
-  border-radius: var(--radius); background: rgba(245, 243, 234, .12); overflow: hidden; }
-.kpi { position: relative; display: flex; flex-direction: column; min-height: 124px;
-  padding: 15px 17px; background: var(--ink); color: var(--canvas);
+  border-radius: var(--radius); background: var(--forest-wash); overflow: hidden; }
+.kpi { position: relative; display: flex; flex-direction: column; min-height: 136px;
+  padding: 16px 18px; background: var(--ink); color: var(--canvas);
   transition: background-color 140ms var(--ease), transform 140ms var(--ease);
   animation: cc-in 260ms var(--ease) backwards; }
 .kpi::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
-  background: var(--kpi-accent, var(--mist)); }
-.kpi--green { --kpi-accent: var(--moss); }
-.kpi--cyan { --kpi-accent: var(--mist); }
-.kpi--blue { --kpi-accent: var(--lavender); }
-.kpi--amber { --kpi-accent: var(--sage); }
-.kpi--red { --kpi-accent: var(--canvas); }
-.kpi:first-child { background: #2E4843; }
-.kpi:hover { background: var(--secondary); transform: translateY(-2px); }
-.kpi-label { color: var(--mist); font-size: 9px; line-height: 13px;
-  letter-spacing: .12em; text-transform: uppercase; }
-.kpi-value { margin: 8px 0 2px; color: var(--canvas); font-family: var(--sans);
-  font-size: 25px; font-weight: 600; line-height: 28px; letter-spacing: -.03em; }
+  background: var(--kpi-accent, var(--sky)); }
+.kpi--green { --kpi-accent: var(--forest); }
+.kpi--cyan { --kpi-accent: var(--sky); }
+.kpi--blue { --kpi-accent: var(--terra); }
+.kpi--amber { --kpi-accent: var(--amber); }
+.kpi--red { --kpi-accent: var(--terra); }
+.kpi:first-child { background: var(--forest-deep); }
+.kpi:hover { background: var(--forest-deep); transform: translateY(-2px); }
+.kpi-label { color: var(--mist); font-size: var(--fs-micro); line-height: 15px;
+  letter-spacing: .1em; text-transform: uppercase; }
+.kpi-value { margin: 10px 0 3px; color: var(--canvas); font-family: var(--sans);
+  font-size: var(--fs-value); font-weight: 600; line-height: 34px; letter-spacing: -.035em; }
 .kpi-value.na { color: var(--mist); }
-.kpi-sub { color: var(--mist); font-size: 10px; line-height: 15px; }
+.kpi-sub { color: var(--mist); font-size: var(--fs-small); line-height: 18px; }
 .kpi-delta { margin-top: auto; padding-top: 8px; color: var(--mist);
-  font-size: 10px; line-height: 14px; letter-spacing: .04em; }
+  font-size: var(--fs-micro); line-height: 15px; letter-spacing: .04em; }
 .kpi:nth-child(2) { animation-delay: 30ms; } .kpi:nth-child(3) { animation-delay: 60ms; }
 .kpi:nth-child(4) { animation-delay: 90ms; } .kpi:nth-child(5) { animation-delay: 120ms; }
 .kpi:nth-child(6) { animation-delay: 150ms; } .kpi:nth-child(7) { animation-delay: 180ms; }
@@ -554,13 +659,13 @@ footer { visibility: hidden; }
   align-items: center; min-height: 32px; border-bottom: 1px solid var(--line); }
 .share-row:last-child { border-bottom: 0; }
 .share-row:hover { background: var(--wash); }
-.share-row span { color: var(--text); font-size: 12px; }
-.share-bar { height: 3px; border-radius: var(--radius-sm); background: var(--sage); }
+.share-row span { color: var(--text); font-size: var(--fs-small); }
+.share-bar { height: 4px; border-radius: var(--radius-sm); background: var(--forest-wash); }
 .share-bar i { display: block; height: 100%; }
-.share-bar i.local { background: var(--local); }
-.share-bar i.cloud { background: var(--mist); }
-.share-bar i.other { background: var(--moss); }
-.share-row b { color: var(--text); font-size: 12px; font-weight: 600; text-align: right; }
+.share-bar i.local { background: var(--forest); }
+.share-bar i.cloud { background: var(--sky); }
+.share-bar i.other { background: var(--terra); }
+.share-row b { color: var(--forest); font-size: var(--fs-small); font-weight: 600; text-align: right; }
 
 /* Flow and architecture -------------------------------------------------- */
 .flow { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -569,45 +674,44 @@ footer { visibility: hidden; }
 .stage { min-width: 0; padding: 12px 14px; border-radius: var(--radius-sm);
   background: var(--surface); transition: background-color 140ms var(--ease); }
 .stage:hover { background: var(--sage); }
-.stage h2 { margin: 0 0 10px; color: var(--text); font-size: 12px; font-weight: 600;
+.stage h2 { margin: 0 0 10px; color: var(--text); font-size: var(--fs-small); font-weight: 600;
   letter-spacing: .01em; }
 .stage .row { display: flex; justify-content: space-between; gap: 8px;
   padding: 4px 0; border-top: 1px solid var(--line); color: var(--text);
-  font-size: 11px; line-height: 16px; }
-.stage .row b { color: var(--text); font-weight: 600; font-size: 11px; }
+  font-size: 12px; line-height: 17px; }
+.stage .row b { color: var(--text); font-weight: 600; font-size: 12px; }
 .stage .row b[class]::before { content: ""; display: inline-block; width: 5px; height: 5px;
   margin-right: 6px; border-radius: 50%; vertical-align: middle; }
-.stage .row b.tone-ink::before { background: var(--ink); }
-.stage .row b.tone-green::before { background: var(--moss); }
-.stage .row b.tone-cyan::before { background: var(--mist); }
-.stage .row b.tone-blue::before { background: var(--lavender); }
-.stage .row b.tone-amber::before { background: var(--sage); }
-.stage .row b.tone-red::before { background: var(--bad); }
-.stage .row b.tone-grey::before { background: var(--moss); }
-.conn { display: none; }
+.stage .row b.tone-ink::before { background: var(--forest); }
+.stage .row b.tone-green::before { background: var(--forest); }
+.stage .row b.tone-cyan::before { background: var(--sky); }
+.stage .row b.tone-blue::before { background: var(--terra); }
+.stage .row b.tone-amber::before { background: var(--amber); }
+.stage .row b.tone-red::before { background: var(--terra); }
+.stage .row b.tone-grey::before { background: var(--secondary); }
 .layer { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px;
   align-items: start; padding: 13px 16px; border: 1px solid var(--line);
   border-top: 0; border-radius: var(--radius-sm); background: var(--surface);
   transition: background-color 140ms var(--ease); }
 .layer:first-of-type { border-top: 1px solid var(--line); }
 .layer:hover { background: var(--sage); }
-.layer h2 { margin: 0; font-size: 13px; font-weight: 600; }
-.layer h2::before { content: "— "; color: var(--ink); }
-.layer p { margin: 0; color: var(--text); font-size: 12px; line-height: 18px; }
+.layer h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.layer h2::before { content: "— "; color: var(--terra); }
+.layer p { margin: 0; color: var(--text); font-size: var(--fs-small); line-height: 20px; }
 .tag { display: inline-block; margin: 0 4px 4px 0; padding: 2px 6px;
   border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--sage); color: var(--text);
-  font-family: var(--mono); font-size: 10px; line-height: 16px; }
+  background: var(--forest-wash); color: var(--forest);
+  font-family: var(--mono); font-size: var(--fs-micro); line-height: 17px; }
 
 /* Notes ------------------------------------------------------------------ */
-.note { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--line);
-  border-radius: var(--radius); border-left: 2px solid var(--moss); background: var(--surface);
-  color: var(--text); font-size: 12px; line-height: 19px; }
-.note.warn { border-left-color: var(--lavender); }
-.note.bad { border-left-color: var(--ink); }
+.note { margin: 12px 0; padding: 14px 16px; border: 1px solid var(--line);
+  border-radius: var(--radius); border-left: 2px solid var(--forest); background: var(--surface);
+  color: var(--text); font-size: var(--fs-small); line-height: 20px; }
+.note.warn { border-left-color: var(--amber); background: var(--amber-wash); }
+.note.bad { border-left-color: var(--terra); background: var(--terra-wash); }
 .note b { color: var(--text); font-weight: 600; }
 .note code { padding: 0 4px; border: 1px solid var(--line);
-  color: var(--text); font-family: var(--mono); font-size: 10px; }
+  color: var(--forest); font-family: var(--mono); font-size: var(--fs-micro); }
 .note ul { margin: 7px 0 0 18px; padding: 0; }
 .note li { margin: 4px 0; }
 
@@ -617,8 +721,8 @@ footer { visibility: hidden; }
 .empty-mark { width: 30px; height: 30px; flex: 0 0 30px; display: grid; place-items: center;
   border: 1px solid var(--line); border-radius: var(--radius-sm);
   background: var(--sage); color: var(--text); font-family: var(--mono); font-size: 14px; }
-.empty-copy b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
-.empty-copy p { margin: 5px 0 0; color: var(--text); font-size: 12px; line-height: 18px; }
+.empty-copy b { display: block; color: var(--forest); font-size: 14px; font-weight: 600; }
+.empty-copy p { margin: 5px 0 0; color: var(--secondary); font-size: var(--fs-small); line-height: 20px; }
 
 /* Footer ----------------------------------------------------------------- */
 .site-footer { margin: 28px 0 0; border-top: 1px solid var(--line); }
@@ -629,18 +733,18 @@ footer { visibility: hidden; }
   width: 28px; height: 28px; flex: 0 0 28px; border: 1px solid var(--line);
   border-radius: var(--radius-sm); background: var(--surface); color: var(--text);
   font-family: var(--mono); font-size: 10px; font-weight: 600; }
-.foot-brand b { display: block; font-size: 12px; font-weight: 600; letter-spacing: .1em; }
-.foot-brand p { margin: 3px 0 0; max-width: 52ch; color: var(--text);
-  font-size: 11px; line-height: 16px; }
+.foot-brand b { display: block; font-size: var(--fs-small); font-weight: 600; letter-spacing: .1em; }
+.foot-brand p { margin: 3px 0 0; max-width: 52ch; color: var(--secondary);
+  font-size: 12px; line-height: 18px; }
 .foot-links { display: flex; flex-wrap: wrap; gap: 8px 20px; }
 .foot-links a { display: inline-flex; align-items: center; min-height: 40px;
-  color: var(--text); font-size: 12px; text-decoration: underline;
+  color: var(--text); font-size: var(--fs-small); text-decoration: underline;
   text-underline-offset: 4px; transition: color 140ms var(--ease); }
-.foot-links a:hover { color: var(--ink); }
+.foot-links a:hover { color: var(--forest); }
 .foot-base { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px;
   padding: 8px 0 14px; border-top: 1px solid var(--line);
-  color: var(--text); font-family: var(--mono); font-size: 10px;
-  line-height: 15px; letter-spacing: .04em; }
+  color: var(--secondary); font-family: var(--mono); font-size: var(--fs-micro);
+  line-height: 16px; letter-spacing: .04em; }
 
 @keyframes cc-in {
   from { opacity: 0; transform: translateY(5px); }
@@ -652,14 +756,17 @@ footer { visibility: hidden; }
 
 /* Responsive ------------------------------------------------------------- */
 @media (max-width: 1180px) {
-  .site-head { grid-template-columns: minmax(190px, 1fr) auto; }
   .head-status { display: none; }
   .hero { grid-template-columns: 1fr; }
   .side { grid-template-columns: 1fr 1fr; grid-template-rows: auto; }
   .flow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 980px) {
-  .site-head { grid-template-columns: 1fr auto; gap: 12px; padding: 12px 0; }
+  :root { --head-actions-width: 220px; }
+  .site-head { grid-template-columns: auto 1fr; grid-template-rows: auto auto;
+    row-gap: 8px; padding: 10px 0; }
+  .brand { padding-right: 0; border-right: 0; }
+  .st-key-sitehead .st-key-headactions { top: 10px; }
   .nav { display: none; }
   .mobile-nav { display: block; }
   .lead-row { grid-template-columns: 1fr; }
@@ -670,10 +777,15 @@ footer { visibility: hidden; }
   .foot-top { align-items: flex-start; flex-direction: column; }
 }
 @media (max-width: 640px) {
+  :root { --head-actions-width: 206px; }
   [data-testid="stMainBlockContainer"] { padding: 0 16px; }
+  .site-head { grid-template-columns: 1fr auto; }
+  .st-key-sitehead .st-key-headactions { top: 10px; padding: 2px; }
+  .st-key-headactions [data-testid="stPopoverButton"] button,
+  .st-key-headactions [data-testid="stButton"] button { min-height: 30px; padding: 0 8px; font-size: 11px; }
   .brand-sub { display: none; }
   .brand-title { font-size: 11px; }
-  .nav-item { min-height: 44px; padding: 10px; font-size: 12px; }
+  .nav-item { min-height: 44px; padding: 10px; font-size: var(--fs-small); }
   .panel, .dark-panel, .flow-panel { padding: 16px; }
   .panel-head { flex-direction: column; gap: 4px; }
   .chart-grid { height: 170px; }
@@ -688,6 +800,45 @@ footer { visibility: hidden; }
   .share-row { grid-template-columns: 92px minmax(0, 1fr) 48px; }
   .foot-links { flex-direction: column; gap: 0; }
   .foot-base { flex-direction: column; }
+}
+/* Judge path and live status --------------------------------------------- */
+.status-grid {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px; margin: 12px 0 18px; border: 1px solid var(--line);
+  background: var(--line); border-radius: var(--radius-sm); overflow: hidden;
+}
+.status-item { min-width: 0; padding: 10px 12px; background: var(--surface); }
+.status-item span { display: block; color: var(--secondary);
+  font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .08em; text-transform: uppercase; }
+.status-item b { display: block; margin-top: 4px; color: var(--forest);
+  font-family: var(--mono); font-size: var(--fs-small); font-weight: 600; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.status-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px;
+  border-radius: 50%; background: var(--moss); vertical-align: 1px; }
+.status-dot.is-off { background: var(--secondary); }
+.status-dot.is-warn { background: var(--ink); }
+.judge-card {
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 0; margin: 0 0 18px; border: 1px solid var(--ink);
+  border-radius: var(--radius-sm); background: var(--surface); overflow: hidden;
+}
+.judge-copy { padding: 16px 18px; }
+.judge-copy .eyebrow { color: var(--secondary); }
+.judge-copy h2 { margin: 6px 0 6px; font-family: var(--serif); font-size: var(--fs-card-title); font-weight: 400; }
+.judge-copy p { margin: 0; color: var(--secondary); font-size: var(--fs-small); line-height: 1.55; }
+.judge-steps { display: grid; align-content: center; gap: 8px; padding: 16px 18px;
+  background: var(--sage); border-left: 1px solid var(--line); }
+.judge-step { display: flex; gap: 10px; align-items: baseline; color: var(--text);
+  font-family: var(--mono); font-size: 12px; line-height: 1.45; }
+.judge-step i { flex: 0 0 18px; font-style: normal; font-weight: 600; }
+@media (max-width: 900px) {
+  .status-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .judge-card { grid-template-columns: 1fr; }
+  .judge-steps { border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (max-width: 640px) {
+  .status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .judge-copy h2 { font-size: 21px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html, main.stMain { scroll-behavior: auto; }
@@ -812,6 +963,18 @@ def _lower(s: pd.Series) -> pd.Series:
     return s.fillna("").astype(str).str.strip().str.lower()
 
 
+def inference_latency(d: pd.DataFrame) -> pd.Series:
+    """Latency values that represent an actual model call, not a demo or cache."""
+    values = pd.to_numeric(d.get("latency_ms"), errors="coerce")
+    real = (
+        d["status_n"].isin(INFERENCE_STATUSES)
+        & ~_lower(d["provider"]).isin(NON_INFERENCE_PROVIDERS)
+        & values.notna()
+        & (values > 0)
+    )
+    return values[real].dropna()
+
+
 def _parse_time(s: pd.Series) -> pd.Series:
     try:
         t = pd.to_datetime(s, errors="coerce", utc=True, format="mixed")
@@ -828,7 +991,7 @@ def prepare(raw: pd.DataFrame) -> pd.DataFrame:
         df[c] = np.nan
     df.attrs["missing"] = missing
 
-    for c in ("latency_ms", "energy_wh", "co2e_g"):
+    for c in ("latency_ms", "energy_wh", "co2e_g", "grid_intensity"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["ts"] = _parse_time(df["timestamp"])
     df["row_id"] = df["id"] if "id" not in missing else df.index
@@ -863,10 +1026,21 @@ def prepare(raw: pd.DataFrame) -> pd.DataFrame:
     )
 
     m = _lower(df["measurement_method"])
+    provider_l = _lower(df["provider"])
     df["energy_kind"] = np.select(
         [df["energy_wh"].isna(), m.str.contains("estimat|model|assum"), m.str.contains("nvml|measur|gpu")],
         ["Unavailable", "Estimated", "Measured (NVML)"],
         default="Unspecified method",
+    )
+
+    # Compact provenance badges: what kind of response this row actually was.
+    df["is_cache"] = provider_l.str.contains("prompt cache|cache") | s.str.contains("cache")
+    df["is_demo"] = provider_l.str.contains("demo|built-in") | s.str.contains("fallback")
+    df["measurement_status"] = np.select(
+        [df["is_cache"], df["is_demo"], df["tier"] == CLOUD,
+         df["energy_wh"].notna() & m.str.contains("nvml|measur|gpu")],
+        ["Cache", "Demo", "Cloud", "Measured"],
+        default="N/A",
     )
 
     df["is_baseline"] = (m + " " + reason).str.contains("baseline|gemini_only|gemini-only|gemini only")
@@ -879,10 +1053,11 @@ def group_metrics(d: pd.DataFrame) -> dict:
     known = int((d["status_n"] != "Unknown").sum())
     failed = int((d["status_n"] == FAILED_STATUS).sum())
     succeeded = int(d["status_n"].isin(SUCCESS_STATUSES).sum())
-    lat = d.loc[d["status_n"] != FAILED_STATUS, "latency_ms"].dropna()
+    lat = inference_latency(d)
     en = d["energy_wh"].dropna()
     q_pass, q_fail = int((d["quality_n"] == "Pass").sum()), int((d["quality_n"] == "Fail").sum())
     tier_known = int(d["tier"].isin([LOCAL, CLOUD]).sum())
+    cache_hits = int(d["is_cache"].sum()) if "is_cache" in d else 0
     nan = np.nan
     return {
         "requests": n,
@@ -890,6 +1065,9 @@ def group_metrics(d: pd.DataFrame) -> dict:
         "failed": failed,
         "success_rate": succeeded / known * 100 if known else nan,
         "failure_rate": failed / known * 100 if known else nan,
+        "latency_n": len(lat),
+        "cache_hits": cache_hits,
+        "cache_rate": cache_hits / n * 100 if n else nan,
         "avg_latency": lat.mean() if len(lat) else nan,
         "median_latency": lat.median() if len(lat) else nan,
         "p95_latency": lat.quantile(0.95) if len(lat) else nan,
@@ -911,9 +1089,12 @@ METRIC_ROWS = [
     ("Successful responses", "succeeded", f_int),
     ("Success rate", "success_rate", f_pct),
     ("Failure rate", "failure_rate", f_pct),
-    ("Average latency", "avg_latency", lambda v: f_num(v, 0, " ms")),
-    ("Median latency", "median_latency", lambda v: f_num(v, 0, " ms")),
-    ("P95 latency", "p95_latency", lambda v: f_num(v, 0, " ms")),
+    ("Real inference calls", "latency_n", f_int),
+    ("Exact cache hits", "cache_hits", f_int),
+    ("Exact cache hit rate", "cache_rate", f_pct),
+    ("Average inference latency", "avg_latency", lambda v: f_num(v, 0, " ms")),
+    ("Median inference latency", "median_latency", lambda v: f_num(v, 0, " ms")),
+    ("P95 inference latency", "p95_latency", lambda v: f_num(v, 0, " ms")),
     ("GPU energy, total measured", "energy_total", lambda v: f_sig(v, " Wh")),
     ("GPU energy per request", "energy_avg", lambda v: f_sig(v, " Wh")),
     ("Requests with energy measured", "energy_cov", f_pct),
@@ -1012,22 +1193,22 @@ def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go
         template="plotly_white",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(family="Inter Tight, sans-serif", color=C["secondary"], size=12),
+        font=dict(family="Fira Sans, sans-serif", color=C["secondary"], size=14),
         height=height,
         margin=dict(l=20, r=20, t=54 if title else 24, b=28),
         bargap=0.28,
         legend=dict(orientation="h", y=-0.18, x=0, xanchor="left", title=None,
                     bgcolor="rgba(0,0,0,0)", itemsizing="constant",
-                    font=dict(size=10, color=C["secondary"])),
-        title=dict(text=title, font=dict(size=15, color=C["text"], family="Inter Tight, sans-serif"),
+                    font=dict(size=11, color=C["secondary"])),
+        title=dict(text=title, font=dict(size=17, color=C["text"], family="Fira Sans, sans-serif"),
                    x=0.01, xanchor="left") if title else None,
         colorway=CHART_COLORS,
         hoverlabel=dict(bgcolor=C["panel"], font_color=C["text"], align="left",
                         bordercolor=C["line"],
-                        font=dict(family="IBM Plex Mono, monospace", size=10)),
+                        font=dict(family="Fira Code, monospace", size=11)),
     )
-    axis_font = dict(family="IBM Plex Mono, monospace", size=10, color=C["secondary"])
-    axis_title_font = dict(family="Inter Tight, sans-serif", size=11, color=C["secondary"])
+    axis_font = dict(family="Fira Code, monospace", size=11, color=C["secondary"])
+    axis_title_font = dict(family="Fira Sans, sans-serif", size=12, color=C["secondary"])
     fig.update_xaxes(gridcolor=C["line"], gridwidth=1, griddash="dot", zeroline=False, showline=True,
                      linecolor=C["line"], tickcolor=C["line"], tickfont=axis_font,
                      title_font=axis_title_font)
@@ -1040,8 +1221,8 @@ def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go
             trace.marker.cornerradius = "0 2 2 0" if trace.orientation == "h" else "2 2 0 0"
             trace.marker.line.width = 0
             if trace.text is not None:
-                trace.textfont.family = "IBM Plex Mono, monospace"
-                trace.textfont.size = 10
+                trace.textfont.family = "Fira Code, monospace"
+                trace.textfont.size = 11
                 trace.textfont.color = C["text"]
         elif isinstance(trace, go.Scatter):
             mode = trace.mode or ""
@@ -1077,8 +1258,8 @@ def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go
             trace.marker.opacity = 0.75
             trace.marker.line.width = 0
         elif isinstance(trace, go.Sankey):
-            trace.textfont.family = "IBM Plex Mono, monospace"
-            trace.textfont.size = 10
+            trace.textfont.family = "Fira Code, monospace"
+            trace.textfont.size = 11
             trace.textfont.color = C["text"]
             trace.node.line.color = C["panel"]
             trace.node.line.width = 1
@@ -1243,7 +1424,8 @@ def page_header(title: str, subtitle: str) -> None:
     nav = st.session_state.get("nav_page", PAGES[0])
     idx = PAGES.index(nav) + 1
     slug = PAGE_SLUGS.get(nav, "")
-    meta = "interactive · live" if nav == "Playground" else "read-only · local"
+    # Command center embeds the Playground; the other six views are read-only.
+    meta = "interactive · live" if nav == PAGES[0] else "read-only · local"
     st.markdown(
         f'<div class="page-head">'
         f'<div class="page-eyebrow"><b>{idx:02d}</b><i></i><span>{html.escape(slug)}</span></div>'
@@ -1254,13 +1436,143 @@ def page_header(title: str, subtitle: str) -> None:
     )
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def _worker_health() -> dict:
+    """Cheap, read-only worker status for the public header. Never returns tokens."""
+    url = str(get_setting("LOCAL_WORKER_URL") or "").strip()
+    if not url or not url.startswith(("http://", "https://")):
+        return {"state": "unconfigured", "model": "N/A", "co2e": False}
+    try:
+        response = requests.get(
+            f"{url.rstrip('/')}/health", timeout=2, allow_redirects=False
+        )
+        if response.status_code != 200:
+            raise ValueError("worker returned an error")
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        return {"state": "offline", "model": "N/A", "co2e": False}
+    if str(data.get("status") or "").lower() != "online":
+        return {"state": "offline", "model": "N/A", "co2e": False}
+    return {
+        "state": "online",
+        "model": str(data.get("model") or "N/A"),
+        "co2e": bool(data.get("co2e_intensity_configured")),
+    }
+
+
+def _gemini_daily_cap() -> int:
+    """Optional daily cloud-run ceiling; 0 means no cap is configured."""
+    raw = get_setting("CARBON_CASCADE_GEMINI_MAX_RUNS_PER_DAY")
+    try:
+        return max(0, int(raw or 0))
+    except ValueError:
+        return 0
+
+
+def _gemini_usage() -> int | None:
+    """Persisted runs reserved today. None means the guardrail cannot be verified."""
+    try:
+        return cc_db.gemini_runs_today()
+    except Exception:
+        logging.exception("Gemini usage counter could not be read")
+        return None
+
+
+def _gemini_remaining() -> int | None:
+    """Remaining cloud runs today, or None when no cap is configured or verifiable."""
+    cap = _gemini_daily_cap()
+    if cap <= 0:
+        return None
+    used = _gemini_usage()
+    return None if used is None else max(0, cap - used)
+
+
+def _gemini_allowed() -> tuple[bool, str]:
+    cap = _gemini_daily_cap()
+    if cap <= 0:
+        return True, ""
+    used = _gemini_usage()
+    if used is None:
+        return False, "The Gemini daily cap cannot be verified, so cloud runs are blocked."
+    if used < cap:
+        return True, ""
+    return False, (
+        f"Daily Gemini cap reached ({cap} runs). "
+        "Raise CARBON_CASCADE_GEMINI_MAX_RUNS_PER_DAY to allow more."
+    )
+
+
+def system_status() -> None:
+    """Show the facts a judge needs before pressing Run."""
+    health = _worker_health()
+    dot = {
+        "online": "",
+        "offline": " is-off",
+        "unconfigured": " is-warn",
+    }[health["state"]]
+    label = {
+        "online": "Online",
+        "offline": "Offline",
+        "unconfigured": "Not configured",
+    }[health["state"]]
+
+    factor = str(get_setting("CARBON_CASCADE_GRID_INTENSITY", use_secrets=False) or "").strip()
+    try:
+        factor_txt = f"{float(factor):g} g/kWh" if factor and health["co2e"] else "N/A"
+    except ValueError:
+        factor_txt = "N/A"
+    cache_stats = prompt_cache.stats()
+    cache_txt = (
+        f"Encrypted · {cache_stats['hits']:,} hits" if cache_stats["enabled"] else "Disabled"
+    )
+    gemini_txt = "Ready" if gemini_ready() else "Not set"
+    if gemini_ready() and _gemini_daily_cap() > 0:
+        remaining = _gemini_remaining()
+        gemini_txt += f" · {remaining} left" if remaining is not None else " · cap unavailable"
+    items = [
+        ("Local worker", f'<i class="status-dot{dot}"></i>{label}'),
+        ("Model", html.escape(health["model"])),
+        ("CO₂e factor", factor_txt),
+        ("Prompt cache", html.escape(cache_txt)),
+        ("Gemini", html.escape(gemini_txt)),
+        ("Storage", html.escape("Encrypted" if data_protection.secret() else "Plaintext")),
+    ]
+    cells = "".join(
+        f'<div class="status-item"><span>{html.escape(name)}</span><b>{value}</b></div>'
+        for name, value in items
+    )
+    st.html(f'<div class="status-grid" aria-label="Live system status">{cells}</div>')
+    st.caption(
+        "CO₂e factor is an assumption set by CARBON_CASCADE_GRID_INTENSITY and stored "
+        "with each row; it is not a direct measurement."
+    )
+
+
+def judge_path() -> None:
+    """A short, honest path through the app for first-time visitors and judges."""
+    st.html(
+        '<div class="judge-card">'
+        '<div class="judge-copy"><div class="eyebrow">60-second demo</div>'
+        '<h2>One prompt. One real measurement.</h2>'
+        '<p>Run the Playground below in Local Qwen mode, then check the recorded '
+        'provider, GPU energy, CO₂e and grid factor. Cloud Gemini stays optional.</p>'
+        '</div>'
+        '<div class="judge-steps">'
+        '<div class="judge-step"><i>01</i><span>Choose Local Qwen and enter a question.</span></div>'
+        '<div class="judge-step"><i>02</i><span>Click <b>Run my prompt</b>.</span></div>'
+        '<div class="judge-step"><i>03</i><span>Open Benchmark analysis for median, '
+        'p95 and sample size.</span></div>'
+        '</div></div>'
+    )
+
+
 def footer() -> None:
     st.markdown(
         '<footer class="site-footer"><div class="foot-top">'
         '<div class="foot-brand">'
         '<span class="foot-mark">CC</span>'
         '<div><b>CARBON CASCADE</b>'
-        '<p>Carbon-aware AI inference routing. Local-first, free by design, no paid API calls.</p>'
+        '<p>Carbon-aware AI inference routing. Local-first, Gemini-aware; cloud calls are optional.</p>'
         '</div></div>'
         '<nav class="foot-links" aria-label="Footer links">'
         f'<a href="{sf.utm_url(REPO_URL, "footer", attr=True)}" target="_blank" '
@@ -1318,8 +1630,128 @@ def _playground_allowed() -> tuple[bool, str]:
     return True, ""
 
 
+def _finalize_manual_run(prompt: str, result: dict, routing_reason: str, *, fallback: bool = False) -> dict:
+    """Shared quality check, classification and logging for manual Playground modes."""
+    from evaluator import check_quality
+    from router import classify_prompt, log_result
+
+    passed, quality_reason = check_quality(prompt, result.get("answer", ""))
+    result.update({
+        "complexity": classify_prompt(prompt),
+        "escalated": False,
+        "quality_check": "Pass" if passed else "Fail",
+        "routing_reason": routing_reason,
+        "request_status": "completed_with_fallback" if fallback else "completed",
+        "error_message": "Local worker unavailable; see server log." if fallback else None,
+        "quality_reason": quality_reason,
+    })
+    return log_result(result, prompt)
+
+
+def _cached_playground_result(prompt: str, mode: str) -> dict | None:
+    """Return a logged cache-hit result, or None when no cached answer exists."""
+    cached = prompt_cache.get(prompt, mode)
+    if cached is None:
+        return None
+    result = dict(cached)
+    result.update({
+        "provider": "Prompt cache",
+        "latency_ms": 0.01,
+        "energy_wh": None,
+        "co2e_g": None,
+        "measurement_method": "Exact prompt cache",
+        "routing_reason": (
+            "Exact prompt cache hit; original answer from "
+            f"{cached.get('provider') or 'a previous run'}."
+        ),
+        "request_status": "cache_hit",
+        "error_message": None,
+    })
+    from router import log_result
+    return log_result(result, prompt)
+
+
+def _json_value(value):
+    """JSON-safe display value; missing measurements stay an explicit N/A."""
+    if value is None:
+        return "N/A"
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except (ValueError, TypeError):
+            pass
+    try:
+        if pd.isna(value):
+            return "N/A"
+    except (TypeError, ValueError):
+        pass
+    return value
+
+
+def build_run_receipt(prompt: str, mode: str, result: dict) -> dict:
+    """Build a privacy-safe proof of one Playground run."""
+    provider = str(result.get("provider") or "")
+    status = str(result.get("request_status") or "")
+    method = str(result.get("measurement_method") or "")
+    low_provider, low_status, low_method = provider.lower(), status.lower(), method.lower()
+
+    if "cache" in low_provider or "cache" in low_status:
+        measurement_status = "cache hit — no model call"
+    elif "demo" in low_provider or "fallback" in low_status:
+        measurement_status = "demo fallback — not measured"
+    elif "gemini" in low_provider or "cloud" in low_provider:
+        measurement_status = "cloud call — energy N/A"
+    elif result.get("energy_wh") is not None and ("nvml" in low_method or "measur" in low_method):
+        measurement_status = "measured (NVML)"
+    else:
+        measurement_status = "N/A"
+
+    return {
+        "schema": "carbon-cascade-run-receipt/v1",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "request_id": _json_value(result.get("request_id")),
+        "logged_at": _json_value(result.get("timestamp")),
+        "mode": mode,
+        "provider": _json_value(provider or None),
+        "model": _json_value(result.get("model")),
+        "request_status": _json_value(status or None),
+        "measurement_status": measurement_status,
+        "latency_ms": _json_value(result.get("latency_ms")),
+        "energy_wh": _json_value(result.get("energy_wh")),
+        "co2e_g": _json_value(result.get("co2e_g")),
+        "grid_intensity": _json_value(result.get("grid_intensity")),
+        "measurement_method": _json_value(method or None),
+        "quality_check": _json_value(result.get("quality_check")),
+        "quality_reason": _json_value(result.get("quality_reason")),
+        "routing_reason": _json_value(result.get("routing_reason")),
+        "prompt_sha256_keyed": data_protection.prompt_fingerprint(prompt),
+    }
+
+
+def render_run_receipt(prompt: str, mode: str, result: dict) -> None:
+    """Show and download the receipt without ever including the prompt text."""
+    receipt = build_run_receipt(prompt, mode, result)
+    with st.expander("Run receipt", icon=":material/receipt:"):
+        detail = pd.DataFrame(
+            [{"Field": key.replace("_", " ").title(), "Value": str(_json_value(value))}
+             for key, value in receipt.items()]
+        )
+        show_table(detail, alt="Run receipt fields and values")
+        stamp = str(receipt["request_id"]).replace(" ", "-").replace("/", "-")
+        st.download_button(
+            "Download receipt (JSON)",
+            json.dumps(receipt, indent=2, ensure_ascii=False).encode("utf-8"),
+            file_name=f"carbon-cascade-receipt-{stamp}.json",
+            mime="application/json",
+        )
+        st.caption(
+            "The receipt carries a keyed prompt fingerprint, not the question text. "
+            "No answer text is included."
+        )
+
+
 def page_playground(embedded: bool = False) -> None:
-    """Free inference workspace: local worker first, built-in demo when needed."""
+    """Interactive inference workspace; free local routing with archived Gemini info."""
     if embedded:
         section(
             "Try Carbon Cascade",
@@ -1328,29 +1760,37 @@ def page_playground(embedded: bool = False) -> None:
     else:
         page_header(
             "Playground",
-            "Try free local routing or the built-in demo. No paid API calls and no credits are used.",
+            "Try automatic routing, local Qwen, or cloud Gemini. Each completed run is recorded "
+            "through the existing routing logger. Cloud Gemini is optional.",
         )
         section("Your AI workspace", "Ask a question and see how Carbon Cascade handles it.")
 
-    # Friendly introduction and clear explanation of the two available modes.
+    # Friendly introduction and clear explanation of the three original modes.
     with st.container(border=True):
         st.markdown("### What would you like to explore?")
         st.write(
-            "Type a question below. Carbon Cascade answers it locally when a worker is available, "
-            "then falls back to a clearly labeled built-in demo so the site stays free."
+            "Type a question below. Carbon Cascade will send it to an AI model and show "
+            "you the response alongside the performance measurements that are available."
         )
-        st.caption("This site never calls paid cloud APIs.")
-        mode_cards = st.columns(2)
+        st.caption("Free by default. Cloud Gemini is optional and can spend credits when selected.")
+        st.caption(
+            "Cloud Gemini sends your prompt to the configured Gemini model. Energy and CO₂e "
+            "are never measured for cloud calls and stay N/A."
+        )
+        mode_cards = st.columns(3)
         with mode_cards[0]:
-            st.markdown("**⚡ Auto (free)**")
-            st.caption("Uses the local worker first, then the built-in demo if it is unavailable.")
+            st.markdown("**⚡ Auto routing**")
+            st.caption("Carbon Cascade chooses a model using its routing and quality-check logic.")
         with mode_cards[1]:
             st.markdown("**💻 Local Qwen**")
-            st.caption("Uses your connected local worker; falls back to the free demo if it is offline.")
+            st.caption("Runs Qwen on your connected local worker. Your computer must be on.")
+        with mode_cards[2]:
+            st.markdown("**☁️ Cloud Gemini**")
+            st.caption("Sends your prompt to the configured Gemini cloud model.")
 
         st.divider()
         st.markdown("**1 · Choose how to run your prompt**")
-        mode_options = ["Auto (free)", "Local Qwen"]
+        mode_options = ["Auto", "Local Qwen", "Cloud Gemini"]
         saved_mode = st.session_state.get("playground_mode")
         mode = st.selectbox(
             "Routing mode",
@@ -1358,8 +1798,28 @@ def page_playground(embedded: bool = False) -> None:
             index=mode_options.index(saved_mode) if saved_mode in mode_options else 0,
             key="playground_mode",
             label_visibility="collapsed",
-            help="Both modes are free. Auto uses local routing logic when a worker is connected.",
+            help="Auto and Local Qwen are free; Cloud Gemini needs an API key and can spend credits.",
         )
+        if gemini_ready():
+            st.caption("Gemini is configured and ready for Cloud Gemini runs.")
+        else:
+            st.caption(
+                "Gemini is not configured. Add GEMINI_API_KEY and GEMINI_MODEL to .env or "
+                "Streamlit secrets to enable Cloud Gemini."
+            )
+        if mode == "Cloud Gemini":
+            st.checkbox(
+                "I understand this sends the prompt to Gemini and may spend credits.",
+                key="gemini_cost_ack",
+            )
+            remaining = _gemini_remaining()
+            if remaining is None:
+                st.caption("No daily Gemini cap is configured; the 10-run rate limit still applies.")
+            else:
+                st.caption(
+                    f"Daily Gemini runs remaining across this machine: {remaining}. "
+                    "Cache hits do not use a cloud run."
+                )
 
         st.markdown("**2 · Start with an example, or write your own**")
         examples = [
@@ -1381,7 +1841,10 @@ def page_playground(embedded: bool = False) -> None:
             key="playground_prompt",
             help="Be as specific as you like. A clear prompt usually produces a more useful answer.",
         )
-        st.caption("Your completed inference is added to the existing routing logs. Nothing is sent to a paid API.")
+        st.caption(
+            "Your completed inference is added to the existing routing logs. "
+            "Repeating the exact question reuses a cached answer when available."
+        )
         run_clicked = st.button(
             "Run my prompt  →",
             type="primary",
@@ -1398,40 +1861,97 @@ def page_playground(embedded: bool = False) -> None:
             st.warning("Please enter a question first, or choose one of the example prompts.")
         elif len(clean_prompt) > PLAYGROUND_MAX_PROMPT:
             st.warning(f"Please keep your prompt under {PLAYGROUND_MAX_PROMPT:,} characters.")
+        elif mode == "Cloud Gemini" and not gemini_ready():
+            st.warning(
+                "Gemini is not configured. Add GEMINI_API_KEY and GEMINI_MODEL to .env or "
+                "Streamlit secrets to enable Cloud Gemini."
+            )
+        elif mode == "Cloud Gemini" and not st.session_state.get("gemini_cost_ack"):
+            st.warning("Confirm the Gemini cost notice above before running in Cloud Gemini mode.")
+        elif mode == "Cloud Gemini":
+            st.session_state.setdefault("playground_runs", []).append(time.time())
+            try:
+                result = _cached_playground_result(clean_prompt, mode)
+                if result is not None:
+                    st.caption(
+                        f"Answer served from the exact prompt cache for {mode} — "
+                        "no model call was made."
+                    )
+                else:
+                    cap_ok, cap_reason = _gemini_allowed()
+                    if not cap_ok:
+                        st.warning(cap_reason)
+                        result = None
+                    else:
+                        try:
+                            cc_db.reserve_gemini_run()
+                        except Exception:
+                            logging.exception("Gemini run could not be reserved")
+                            st.warning(
+                                "The Gemini daily cap cannot be verified, so the cloud run was blocked."
+                            )
+                            result = None
+                        else:
+                            with st.spinner("Working on your prompt — waiting for the model response…"):
+                                from providers import run_gemini
+                                result = run_gemini(clean_prompt)
+                                result = _finalize_manual_run(
+                                    clean_prompt, result, "Manual Playground selection: Cloud Gemini"
+                                )
+                            prompt_cache.put(clean_prompt, result, mode)
+
+                if result is not None:
+                    st.session_state["playground_last_result"] = {
+                        "prompt": clean_prompt, "mode": mode, "result": result,
+                    }
+            except Exception:
+                logging.exception("Gemini Playground run failed")
+                st.error("We couldn't complete that run. Please try again.")
         else:
             st.session_state.setdefault("playground_runs", []).append(time.time())
             try:
-                with st.spinner("Working locally — no paid API calls…"):
-                    if mode == "Auto (free)":
-                        from router import route_prompt
-                        result = route_prompt(clean_prompt)
-                    else:
-                        from evaluator import check_quality
-                        from router import classify_prompt, log_result
-                        from providers import run_demo, run_local
-                        try:
-                            result = run_local(clean_prompt)
-                            fallback_reason = None
-                        except Exception:
-                            logging.warning("Local worker unavailable; using free demo")
-                            result = run_demo(clean_prompt)
-                            fallback_reason = (
-                                "Local worker unavailable; free built-in demo responder used."
+                result = _cached_playground_result(clean_prompt, mode)
+                if result is not None:
+                    st.caption(
+                        f"Answer served from the exact prompt cache for {mode} — no model call was made."
+                    )
+                else:
+                    with st.spinner("Working on your prompt — waiting for the model response…"):
+                        if mode == "Auto":
+                            from router import route_prompt
+                            result = route_prompt(clean_prompt)
+                        elif mode == "Cloud Gemini":
+                            from providers import run_gemini
+                            result = run_gemini(clean_prompt)
+                            result = _finalize_manual_run(
+                                clean_prompt, result, "Manual Playground selection: Cloud Gemini"
                             )
+                        else:
+                            from providers import run_demo, run_local
+                            try:
+                                result = run_local(clean_prompt)
+                                fallback_reason = None
+                            except Exception:
+                                logging.warning("Local worker unavailable; using free demo")
+                                result = run_demo(clean_prompt)
+                                fallback_reason = (
+                                    "Local worker unavailable; free built-in demo responder used."
+                                )
 
-                        passed, quality_reason = check_quality(
-                            clean_prompt, result.get("answer", "")
-                        )
-                        result.update({
-                            "complexity": classify_prompt(clean_prompt),
-                            "escalated": False,
-                            "quality_check": "Pass" if passed else "Fail",
-                            "routing_reason": fallback_reason or f"Manual Playground selection: {mode}",
-                            "request_status": "completed_with_fallback" if fallback_reason else "completed",
-                            "error_message": "Local worker unavailable; see server log." if fallback_reason else None,
-                            "quality_reason": quality_reason,
-                        })
-                        result = log_result(result, clean_prompt)
+                            result = _finalize_manual_run(
+                                clean_prompt,
+                                result,
+                                fallback_reason or f"Manual Playground selection: {mode}",
+                                fallback=bool(fallback_reason),
+                            )
+                    prompt_cache.put(clean_prompt, result, mode)
+
+                if result.get("request_status") == "completed_with_fallback":
+                    st.warning(
+                        "The local worker was unavailable, so the free demo responder answered. "
+                        "No real GPU energy or CO₂e was measured. Keep local_worker.py running "
+                        "with CARBON_CASCADE_GRID_INTENSITY set to record emissions."
+                    )
 
                 st.session_state["playground_last_result"] = {
                     "prompt": clean_prompt,
@@ -1462,6 +1982,11 @@ def page_playground(embedded: bool = False) -> None:
 
             if result.get("co2e_g") is None:
                 st.caption("CO₂e: N/A — no measured value was returned for this inference.")
+            elif result.get("grid_intensity") is not None:
+                st.caption(
+                    f"CO₂e: {result['co2e_g']} g — estimated from "
+                    f"{float(result['grid_intensity']):g} gCO₂e/kWh grid factor."
+                )
             else:
                 st.caption(f"CO₂e: {result['co2e_g']} g")
             st.caption(
@@ -1471,6 +1996,9 @@ def page_playground(embedded: bool = False) -> None:
             )
             if result.get("error_message"):
                 st.caption("A provider error was recorded for this run. Details are in the server log.")
+            if result.get("quality_reason"):
+                st.caption(f"Quality detail: {result['quality_reason']}")
+            render_run_receipt(previous["prompt"], previous["mode"], result)
 
 
 def page_overview(df: pd.DataFrame) -> None:
@@ -1478,23 +2006,53 @@ def page_overview(df: pd.DataFrame) -> None:
     page_playground(embedded=True)
 
     n = len(df)
-    lat = df.loc[df["status_n"] != FAILED_STATUS, "latency_ms"].mean()
+    lat = inference_latency(df)
+    lat_avg = lat.mean() if len(lat) else np.nan
+    lat_med = lat.median() if len(lat) else np.nan
+    lat_p95 = lat.quantile(0.95) if len(lat) else np.nan
     co2e = df["co2e_g"].sum(min_count=1)
     evaluated = int(df["quality_n"].isin(["Pass", "Fail"]).sum())
     pass_rate = int((df["quality_n"] == "Pass").sum()) / evaluated * 100 if evaluated else np.nan
     escalations = int(df["escalated_b"].sum())
+    logged_cache_hits = int(df["is_cache"].sum()) if "is_cache" in df else 0
+    cache_stats = prompt_cache.stats()
 
     section("Summary signals", "Derived only from recorded values; missing measurements stay N/A.")
     kpi_row([
-        kpi("Average latency", f_num(lat, 0, " ms"), "successful requests only", "cyan",
-            trend_label(df, lambda d: d.loc[d["status_n"] != FAILED_STATUS, "latency_ms"].mean())),
+        kpi("Median inference latency", f_num(lat_med, 0, " ms"),
+            f"avg {f_num(lat_avg, 0, ' ms')} · p95 {f_num(lat_p95, 0, ' ms')} · {len(lat):,} calls",
+            "cyan", trend_label(df, lambda d: inference_latency(d).median())),
         kpi("Quality pass rate", f_pct(pass_rate), f"{evaluated:,} evaluated", "green"),
         kpi("Recorded CO₂e", f_sig(co2e, " g"),
             f"{int(df['co2e_g'].notna().sum()):,} of {n:,} requests recorded", "amber"),
+        kpi("Exact cache hits", f_int(logged_cache_hits),
+            f"{cache_stats['entries']:,} cached answers · {cache_stats['hits']:,} lookups" if cache_stats["enabled"]
+            else "cache disabled", "blue"),
         kpi("Escalations", f_int(escalations), "after a failed check or error", "blue"),
     ])
 
     sf.coverage_bars(df)
+
+    section("Latency by provider", "Real inference only — demo, cache and failed rows are excluded.")
+    provider_rows = []
+    for provider, group in df.groupby(_lower(df["provider"]).replace("", "unknown")):
+        values = inference_latency(group)
+        if not len(values):
+            continue
+        provider_rows.append({
+            "Provider": str(provider).title(),
+            "Real calls": len(values),
+            "Average": f_num(values.mean(), 0, " ms"),
+            "Median": f_num(values.median(), 0, " ms"),
+            "P95": f_num(values.quantile(0.95), 0, " ms"),
+        })
+    if provider_rows:
+        show_table(
+            pd.DataFrame(provider_rows).sort_values("Real calls", ascending=False),
+            alt="Latency by provider for real inference calls",
+        )
+    else:
+        empty_state("No completed inference calls with a recorded latency yet.")
 
     if df["ts"].notna().any():
         d = df.dropna(subset=["ts"]).copy()
@@ -1525,16 +2083,18 @@ def page_overview(df: pd.DataFrame) -> None:
                 unsafe_allow_html=True,
             )
 
-        section("Latency over time", "Mean latency of successful requests per time bucket.")
-        ok = d[(d["status_n"] != FAILED_STATUS) & d["latency_ms"].notna()]
+        section("Latency over time", "Median latency of real inference calls per time bucket.")
+        ok = d.copy()
+        ok["real_latency"] = inference_latency(ok)
+        ok = ok[ok["real_latency"].notna()]
         if ok.empty:
-            empty_state("No latency values have been recorded yet.")
+            empty_state("No real inference latency values have been recorded yet.")
         else:
-            g = ok.groupby(["bucket", "tier"])["latency_ms"].mean().reset_index()
-            fig = px.line(g, x="bucket", y="latency_ms", color="tier", markers=True,
+            g = ok.groupby(["bucket", "tier"])["real_latency"].median().reset_index()
+            fig = px.line(g, x="bucket", y="real_latency", color="tier", markers=True,
                           color_discrete_map=TIER_COLORS)
             fig.update_layout(xaxis_title=None, yaxis_title="Latency (ms)")
-            show_chart(style_fig(fig, 320), alt="Mean latency over time by model")
+            show_chart(style_fig(fig, 320), alt="Median inference latency over time by model")
     else:
         note("Timestamps are missing or unreadable, so time-series charts are hidden.", "warn")
 
@@ -1739,12 +2299,12 @@ def page_energy(df: pd.DataFrame) -> None:
 
 
 def page_models(df: pd.DataFrame) -> None:
-    page_header("Model comparison", "Local Qwen versus archived cloud records.")
+    page_header("Model comparison", "Qwen 2.5 1.5B running locally versus Gemini cloud records.")
     if df.empty:
         return empty_state("No requests have been logged.")
     groups = {name: group_metrics(df[df["tier"] == name]) for name in (LOCAL, CLOUD) if (df["tier"] == name).any()}
     if not groups:
-        return empty_state("No request could be matched to Qwen or archived cloud records from its provider or model fields.")
+        return empty_state("No request could be matched to Qwen or Gemini from its provider or model fields.")
 
     section("Side by side")
     show_table(metrics_table(groups), hide_index=False, alt="Local and cloud model comparison")
@@ -1781,7 +2341,34 @@ def page_models(df: pd.DataFrame) -> None:
             fig = px.box(lat, x="tier", y="latency_ms", color="tier", color_discrete_map=TIER_COLORS)
             fig.update_layout(showlegend=False, xaxis_title=None, yaxis_title="ms")
             show_chart(style_fig(fig, 320, "Latency distribution"))
-    note("Energy and CO₂e for archived Gemini rows appear as N/A because cloud energy is neither measured nor estimated here.")
+    note("Energy and CO₂e for Gemini appear as N/A because cloud energy is neither measured nor estimated here.")
+
+    section("Privacy and cost trade-off")
+    show_table(pd.DataFrame([
+        {
+            "Mode": "Local Qwen",
+            "Cost": "No API credits",
+            "Prompt data": "Stays on this machine",
+            "Energy": "Measured with NVML",
+            "CO₂e": "Estimated from the recorded grid factor",
+        },
+        {
+            "Mode": "Cloud Gemini",
+            "Cost": "Can spend credits when configured and selected",
+            "Prompt data": "Sent to the Gemini API",
+            "Energy": "N/A — not measured or estimated",
+            "CO₂e": "N/A — not measured or estimated",
+        },
+        {
+            "Mode": "Exact cache",
+            "Cost": "No API credits",
+            "Prompt data": "Prompt hash and encrypted answer only",
+            "Energy": "N/A — no model call",
+            "CO₂e": "N/A — no model call",
+        },
+    ]), hide_index=False, alt="Privacy, cost and measurement trade-offs by mode")
+    note("Gemini is never called automatically. It is an explicit Playground choice and "
+         "only works when both GEMINI_API_KEY and GEMINI_MODEL are configured.")
 
 
 def log_table(d: pd.DataFrame, *, show_prompt: bool = True) -> pd.DataFrame:
@@ -1804,6 +2391,7 @@ def log_table(d: pd.DataFrame, *, show_prompt: bool = True) -> pd.DataFrame:
         "Latency": d["latency_ms"].map(lambda v: cell(v, lambda x: f"{x:,.0f} ms")),
         "GPU energy": d["energy_wh"].map(lambda v: cell(v, lambda x: f"{x:.4g} Wh")),
         "CO₂e": d["co2e_g"].map(lambda v: cell(v, lambda x: f"{x:.4g} g")),
+        "Grid factor": d["grid_intensity"].map(lambda v: cell(v, lambda x: f"{x:g} g/kWh")),
         "Quality": d["quality_n"],
         "Escalation": d["escalated_b"].map({True: "Yes", False: "No"}),
         "Request status": d["status_n"],
@@ -1859,9 +2447,24 @@ def page_logs(df: pd.DataFrame) -> None:
                                         "selected_model": "Model", "error_message": "Error"}),
                        alt="Requests with error messages")
 
+    if "quality_reason" in view.columns:
+        quality = view[view["quality_reason"].notna()
+                       & (view["quality_reason"].astype(str).str.strip() != "")]
+        if not quality.empty:
+            with st.expander(f"Quality reasons ({len(quality):,})"):
+                show_table(
+                    quality[["row_id", "ts", "selected_model", "quality_n", "quality_reason",
+                             "status_n"]]
+                    .rename(columns={
+                        "row_id": "Request ID", "ts": "Timestamp", "selected_model": "Model",
+                        "quality_n": "Quality", "quality_reason": "Reason", "status_n": "Status",
+                    }),
+                    alt="Quality-check reasons recorded for matching requests",
+                )
+
 
 def page_benchmark(df: pd.DataFrame) -> None:
-    page_header("Benchmark analysis", "Archived Gemini-only baseline versus Carbon Cascade routing.")
+    page_header("Benchmark analysis", "Gemini-only baseline versus Carbon Cascade routing.")
     if df.empty:
         return empty_state("No requests have been logged.")
 
@@ -1874,6 +2477,20 @@ def page_benchmark(df: pd.DataFrame) -> None:
     groups = {"Carbon Cascade": group_metrics(cascade)}
     if not base.empty:
         groups = {"Gemini-only baseline": group_metrics(base), **groups}
+
+    proof = groups["Carbon Cascade"]
+    energy_rows = int(cascade["energy_wh"].notna().sum()) if not cascade.empty else 0
+    co2e_rows = int(cascade["co2e_g"].notna().sum()) if not cascade.empty else 0
+    kpi_row([
+        kpi("Real inference calls", f_int(proof["latency_n"]),
+            "demo, cache, failed and zero-latency rows excluded", "green"),
+        kpi("Median latency", f_num(proof["median_latency"], 0, " ms"),
+            f"p95 {f_num(proof['p95_latency'], 0, ' ms')}", "cyan"),
+        kpi("Energy measured", f_int(energy_rows),
+            f"total {f_sig(proof['energy_total'], ' Wh')}", "amber"),
+        kpi("CO₂e recorded", f_int(co2e_rows),
+            f"total {f_sig(proof['co2e_total'], ' g')}", "blue"),
+    ])
 
     section("Summary")
     show_table(metrics_table(groups), hide_index=False, alt="Benchmark summary metrics")
@@ -1902,7 +2519,7 @@ def page_benchmark(df: pd.DataFrame) -> None:
     if lc:
         show_table(metrics_table(lc), hide_index=False, alt="Local and cloud metrics within Carbon Cascade")
     else:
-        empty_state("No Carbon Cascade requests could be matched to Qwen or archived cloud records.")
+        empty_state("No Carbon Cascade requests could be matched to Qwen or Gemini.")
 
     section("Export")
     label = "baseline" if not base.empty else "all available"
@@ -1921,10 +2538,16 @@ ARCH_LAYERS = [
     ("User interface", ["Streamlit", "Custom CSS"], "Prompts go in; results and analytics come out."),
     ("Carbon Cascade router", ["Python", "router.py"], "Single entry point for every request."),
     ("Complexity classifier", ["Python", "router.py"], "Labels each prompt simple, moderate or complex."),
-    ("Routing engine", ["Python", "router.py"], "Every prompt goes local first; the built-in demo answers when no worker is available."),
-    ("Inference providers", ["Ollama", "Qwen 2.5 1.5B", "providers.py"],
-     "Local inference on the GPU, with a free built-in demo fallback and no paid cloud API."),
-    ("Quality evaluator", ["Python", "evaluator.py"], "Checks local answers and uses the free demo when a response fails."),
+    ("Routing engine", ["Python", "router.py"],
+     "In the original hybrid design, simple and moderate prompts went local and complex prompts went to Gemini, "
+     "with fallback and escalation. This free deployment keeps every prompt local and uses the demo when no "
+     "worker is available."),
+    ("Qwen local / Gemini cloud", ["Ollama", "Qwen 2.5 1.5B", "Gemini API", "providers.py"],
+     "Local GPU inference in the current deployment; the archived cloud tier used the Gemini API for complex "
+     "and escalated prompts."),
+    ("Quality evaluator", ["Python", "evaluator.py"],
+     "Checks local answers. The hybrid design escalated failures to Gemini; this free deployment uses the "
+     "demo fallback."),
     ("SQLite database", ["SQLite", "database.py", "gpu_monitor.py", "NVML"],
      "routing_logs stores latency, GPU energy, CO₂e, routing decisions and failures."),
     ("Analytics dashboard", ["Streamlit", "Plotly", "Pandas", "dashboard.py"], "Read-only views over routing_logs."),
@@ -1941,11 +2564,12 @@ def page_architecture(df: pd.DataFrame | None) -> None:
 
     section("Design principles")
     note("<ul>"
-         "<li>Analytics views only read from <code>routing_logs</code>. The Playground uses local routing "
-         "or the free demo, records each run and never calls a paid API.</li>"
+         "<li>Analytics views only read from <code>routing_logs</code>. The Playground records completed "
+         "local or demo runs through the project's existing logger; Gemini cloud runs are archived "
+         "analytics and no paid API is called here.</li>"
          "<li>Missing measurements display as N/A rather than 0.</li>"
          "<li>Cloud energy and CO₂e are never invented or derived here.</li>"
-         "<li>Benchmark comparisons appear only when baseline records exist.</li></ul>")
+         "<li>Benchmark comparisons appear only when Gemini-only baseline records exist.</li></ul>")
 
     sf.faq_section()
 
@@ -1972,7 +2596,7 @@ def current_page() -> str:
     return PAGE_BY_SLUG.get(st.query_params.get("view", ""), PAGES[0])
 
 
-def top_nav(page: str, db_path: str, limit: int) -> None:
+def top_nav(page: str, db_path: str, limit: int, repo_url: str) -> None:
     """Sticky editorial navbar. Every link is a deep link carrying the data source."""
     carry = sf.carry_params({"db": db_path, "limit": int(limit)})
     home_query = urlencode({"view": PAGE_SLUGS[PAGES[0]], **carry})
@@ -1990,26 +2614,36 @@ def top_nav(page: str, db_path: str, limit: int) -> None:
 
     links = "".join(nav_link(name) for name in PAGES)
     cta = f'<a class="nav-cta" href="?{cta_query}">Live logs</a>'
-    st.html(
-        '<header class="site-head">'
-        f'<a class="brand" href="?{home_query}" title="Carbon Cascade home">'
-        '<span class="brand-mark-frame" aria-hidden="true">CC</span>'
-        '<span class="brand-copy">'
-        '<span class="brand-title">CARBON CASCADE</span>'
-        '<span class="brand-sub">ROUTING TELEMETRY</span>'
-        '</span></a>'
-        f'<nav class="nav" aria-label="Primary views">{links}{cta}</nav>'
-        '<details class="mobile-nav">'
-        '<summary class="menu-toggle" title="Toggle navigation" aria-label="Navigation menu">'
-        '<span class="menu-icon" aria-hidden="true">'
-        '<span></span><span></span><span></span></span>'
-        '<span class="menu-label" aria-hidden="true"></span>'
-        '</summary>'
-        f'<div class="mobile-panel"><nav class="nav" aria-label="Mobile views">{links}{cta}</nav></div>'
-        '</details>'
-        '<div class="head-status"><i></i><b>LIVE</b> / read-only</div>'
-        '</header>'
-    )
+    with st.container(key="sitehead"):
+        st.html(
+            '<header class="site-head">'
+            f'<a class="brand" href="?{home_query}" title="Carbon Cascade home">'
+            '<span class="brand-mark-frame" aria-hidden="true">CC</span>'
+            '<span class="brand-copy">'
+            '<span class="brand-title">CARBON CASCADE</span>'
+            '<span class="brand-sub">ROUTING TELEMETRY</span>'
+            '</span></a>'
+            f'<nav class="nav" aria-label="Primary views">'
+            '<span class="nav-label" aria-hidden="true">Views</span>'
+            f'{links}{cta}</nav>'
+            '<details class="mobile-nav">'
+            '<summary class="menu-toggle" title="Toggle navigation" aria-label="Navigation menu">'
+            '<span class="menu-icon" aria-hidden="true">'
+            '<span></span><span></span><span></span></span>'
+            '<span class="menu-label" aria-hidden="true"></span>'
+            '</summary>'
+            '<div class="mobile-panel"><nav class="nav" aria-label="Mobile views">'
+            f'{links}{cta}</nav></div>'
+            '</details>'
+            '<div class="head-status"><i></i><b>LIVE</b> / read-only</div>'
+            '<span class="head-action-slot" aria-hidden="true"></span>'
+            '</header>'
+        )
+        with st.container(key="headactions", horizontal=True, vertical_alignment="center"):
+            with st.container(key="navsearch"):
+                sf.search_popover(carry)
+            with st.container(key="navtools"):
+                sf.site_tools(carry, repo_url)
 
 
 def context_strip(db_path: str, df: pd.DataFrame) -> None:
@@ -2047,6 +2681,7 @@ def data_controls(db_path: str, limit: int) -> tuple[str, int]:
     """Utility bar: source, then the actions in the order users reach for them."""
     new_db, new_limit = db_path, int(limit)
     with st.container(key="databar", horizontal=True, vertical_alignment="center"):
+        st.html('<span class="databar-label">Data source</span>')
         st.html(
             '<div class="db-chip"><i></i><b>SQLITE</b><span>/</span>'
             f'{html.escape(Path(db_path).name if db_path else "no source")}</div>'
@@ -2075,8 +2710,20 @@ def data_controls(db_path: str, limit: int) -> tuple[str, int]:
                 )
                 sf.copy_button(new_db, "Copy path")
                 sf.copy_button("", "Copy view link", mode="link")
-        sf.databar_extras({"db": db_path, "limit": int(limit)})
-        st.link_button("Repository", sf.utm_url(REPO_URL, "databar"), width="content")
+                cache_info = prompt_cache.stats()
+                if cache_info["enabled"]:
+                    st.caption(
+                        f"Prompt cache: {cache_info['entries']:,} answers · "
+                        f"{cache_info['hits']:,} hits"
+                    )
+                    if st.button(
+                        "Clear prompt cache", icon=":material/delete:", key="clear_cache",
+                        width="content",
+                    ):
+                        prompt_cache.clear()
+                        st.rerun()
+                else:
+                    st.caption("Prompt cache is off until an encryption secret is configured.")
     raw_db = str(new_db).strip()
     safe_db = _safe_db_path(raw_db, allow_env=True)
     if raw_db and not safe_db:
@@ -2107,8 +2754,11 @@ def main() -> None:
         limit_default = 20_000
     limit_default = max(100, min(200_000, limit_default))
 
-    top_nav(page, db_default, limit_default)
+    top_nav(page, db_default, limit_default, REPO_URL)
     db_path, limit = data_controls(db_default, limit_default)
+    system_status()
+    if page == PAGES[0]:
+        judge_path()
     if rejected_db:
         st.warning("That database path is not allowed. Use a SQLite file inside the app folder, "
                    "or set CARBON_CASCADE_DB_DIR.")
