@@ -28,3 +28,22 @@ secondaryBackgroundColor = "#DDE8DC"
 textColor = "#253B37"
 borderColor = "#D9E0D7"
 linkColor = "#253B37"
+
+[server]
+headless = true
+runOnSave = false
+enableStaticServing = false
+enableCORS = true
+enableXsrfProtection = true
+maxUploadSize = 2
+
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"
+showSidebarNavigation = false
+
+[browser]
+gatherUsageStats = false
+
+[logger]
+level = "info"

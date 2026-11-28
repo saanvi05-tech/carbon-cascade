@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+  <url><loc>https://example.com/?view=command-center</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://example.com/?view=routing-intelligence</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://example.com/?view=energy-analytics</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://example.com/?view=model-comparison</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://example.com/?view=live-inference-logs</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://example.com/?view=benchmark-analysis</loc><changefreq>weekly</changefreq></url>
+  <url><loc>https://example.com/?view=system-architecture</loc><changefreq>weekly</changefreq></url>
+</urlset>

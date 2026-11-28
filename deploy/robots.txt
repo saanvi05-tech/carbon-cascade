@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /?db=
+Disallow: /_stcore/
+
+Sitemap: https://example.com/sitemap.xml

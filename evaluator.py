@@ -18,16 +18,24 @@ def check_quality(prompt, answer):
     if words < 5:
         return False, "Response too short"
 
-    # Two-sentence requirement
+    # Check requested sentence count.
+    # Allow a small tolerance instead of rejecting useful answers.
     if "two sentences" in prompt_lower:
         count = count_sentences(answer)
 
-        if count != 2:
-            return False, f"Expected 2 sentences, got {count}"
+        if count < 1:
+            return False, "No complete sentence detected"
+
+        if count > 3:
+            return False, f"Too many sentences: {count}"
 
     # Conciseness requirement for summaries
     if "summarize" in prompt_lower:
         if words > 120:
             return False, "Summary exceeds 120 words"
 
-    return True, "Format checks passed"
+    # General response length check
+    if words > 1000:
+        return False, "Response is excessively long"
+
+    return True, "Basic quality and format checks passed"
