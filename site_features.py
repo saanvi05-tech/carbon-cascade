@@ -21,7 +21,7 @@ import hashlib
 import hmac
 import html
 import json
-import os
+import logging
 import re
 import time
 from datetime import datetime
@@ -31,12 +31,31 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
+from dotenv import load_dotenv
+
+import accounts
+import backups
+import config
+import data_protection
 
 APP_DIR = Path(__file__).resolve().parent
+load_dotenv(APP_DIR / ".env")
 CONTACT_FILE = APP_DIR / "contact_messages.jsonl"
 UTM_FILE = APP_DIR / "utm_log.jsonl"
 CONSENT_COOKIE, AUTH_COOKIE, THEME_COOKIE = "cc_consent", "cc_auth", "cc_theme"
 UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content")
+SEO_DESCRIPTION = (
+    "Carbon Cascade is a local-first, carbon-aware AI routing dashboard with "
+    "read-only analytics for latency, energy use, model quality and routing decisions."
+)
+
+
+def _ga4_id() -> str:
+    raw = config.get_setting("CARBON_CASCADE_GA4_ID").upper()
+    return raw if re.fullmatch(r"G-[A-Z0-9]{8,14}", raw) else ""
+
+
+GA4_ID = _ga4_id()
 
 # --------------------------------------------------------------------------- #
 # Small helpers
@@ -53,6 +72,11 @@ def _qp(name: str, default: str = "") -> str:
     return str(value)
 
 
+def _js_literal(value) -> str:
+    """JSON literal that cannot close the surrounding <script> element."""
+    return json.dumps(value).replace("</", "<\\/")
+
+
 def _cookie(name: str):
     try:
         return st.context.cookies.get(name)
@@ -61,12 +85,8 @@ def _cookie(name: str):
 
 
 def _append_jsonl(path: Path, row: dict) -> bool:
-    try:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-        return True
-    except OSError:
-        return False
+    """User submissions are encrypted at rest; never fall back to plaintext."""
+    return data_protection.append_protected(path, row)
 
 
 def _dialog(title: str):
@@ -82,6 +102,17 @@ def _dialog(title: str):
 # --------------------------------------------------------------------------- #
 
 
+def _is_https() -> bool:
+    """Best-effort HTTPS detection for cookie flags behind a proxy."""
+    try:
+        headers = st.context.headers
+        proto = str(headers.get("X-Forwarded-Proto", "")).lower()
+        origin = str(headers.get("Origin", "")).lower()
+        return proto == "https" or origin.startswith("https://")
+    except Exception:
+        return False
+
+
 def queue_cookie(name: str, value: str, days: float) -> None:
     """Python cannot set cookies; queue them and let a tiny script do it on the next run."""
     st.session_state.setdefault("_cookie_queue", []).append((name, value, days))
@@ -91,8 +122,11 @@ def flush_cookies() -> None:
     queue = st.session_state.pop("_cookie_queue", [])
     if not queue:
         return
+    secure = "; Secure" if _is_https() else ""
     lines = "".join(
-        "d.cookie=" + json.dumps(f"{n}={v}; path=/; max-age={int(days * 86400)}; SameSite=Lax") + ";"
+        "d.cookie="
+        + _js_literal(f"{n}={v}; path=/; max-age={int(days * 86400)}; SameSite=Strict{secure}")
+        + ";"
         for n, v, days in queue
     )
     components.html("<script>try{const d=window.parent.document;" + lines + "}catch(e){}</script>", height=0)
@@ -116,7 +150,8 @@ def cookie_banner() -> None:
         st.markdown(
             "**Cookies.** One first-party cookie remembers your theme and this choice. "
             "If you accept, campaign tags (UTM) in links are logged locally. "
-            "No third-party trackers are loaded."
+            + ("Google Analytics is loaded only after you accept."
+               if GA4_ID else "No third-party trackers are loaded.")
         )
         c1, c2 = st.columns(2)
         if c1.button("Accept", key="ck_accept", type="primary"):
@@ -161,9 +196,10 @@ def capture_utm() -> None:
         st.session_state["utm"] = found
     utm = st.session_state.get("utm")
     if utm and consent_state() == "accepted" and not st.session_state.get("utm_logged"):
+        view = _UTM_CLEAN.sub("", _qp("view"))[:100] or "command-center"
         _append_jsonl(UTM_FILE, {
             "ts": datetime.now().isoformat(timespec="seconds"),
-            "view": _qp("view") or "command-center", **utm,
+            "view": view, **utm,
         })
         st.session_state["utm_logged"] = True
 
@@ -194,8 +230,38 @@ def utm_url(url: str, content: str = "link", attr: bool = False) -> str:
 
 
 def init() -> None:
+    data_protection.migrate_plaintext(CONTACT_FILE)
+    data_protection.migrate_plaintext(UTM_FILE)
+    data_protection.harden_app_files()
+    backups.maybe_backup()
+    seo_head()
+    analytics_head()
     flush_cookies()
     capture_utm()
+
+
+def analytics_head() -> None:
+    """Load GA4 only after consent and only when a valid ID is configured."""
+    if not GA4_ID or consent_state() != "accepted":
+        return
+    gid = _js_literal(GA4_ID)
+    components.html(
+        f"<script async src=\"https://www.googletagmanager.com/gtag/js?id={GA4_ID}\"></script>"
+        f"<script>window.dataLayer=window.dataLayer||[];function gtag(){{dataLayer.push(arguments)}}"
+        f"gtag('js',new Date());gtag('config',{gid},{{anonymize_ip:true}});</script>",
+        height=0,
+    )
+
+
+def seo_head() -> None:
+    """Add a search-result description without changing the approved UI."""
+    content = _js_literal(SEO_DESCRIPTION)
+    components.html(
+        "<script>try{const d=window.parent.document;let m=d.querySelector('meta[name=\"description\"]');"
+        "if(!m){m=d.createElement('meta');m.name='description';d.head.appendChild(m);}"
+        f"m.content={content};}}catch(e){{}}</script>",
+        height=0,
+    )
 
 
 def updated_date() -> datetime:
@@ -347,12 +413,12 @@ SEARCH_PAGES = [
 
 FAQ = [
     ("What does Carbon Cascade do?",
-     "It sends simple and moderate prompts to a local Qwen 2.5 1.5B model through Ollama and complex prompts to Gemini. "
-     "Weak local answers escalate to Gemini, and a Gemini failure falls back to the local model.", None),
+     "It handles every prompt locally when a worker is available and uses a clearly labeled built-in demo when it is not. "
+     "No paid cloud APIs are called and no credits are spent.", None),
     ("How is GPU energy measured?",
      "NVML power sampling covers the whole GPU during the monitoring window. It includes background activity, so it is "
      "an upper bound on what the model itself used.", None),
-    ("Why does Gemini show N/A for energy?",
+    ("Why do archived cloud rows show N/A for energy?",
      "Cloud energy is neither measured nor estimated here. Missing values always display as N/A, never as zero.", None),
     ("Does the dashboard calculate CO₂e?",
      "No. CO₂e appears exactly as recorded in the database. If nothing was recorded, nothing is shown.", None),
@@ -360,14 +426,18 @@ FAQ = [
      "Open Data source in the top bar, or set an environment variable before launching.",
      "export CARBON_CASCADE_DB=/path/to/your.db\nstreamlit run dashboard.py"),
     ("How do I run a Gemini-only baseline?",
-     "Log baseline runs into routing_logs with the word baseline in routing_reason or measurement_method. "
-     "The benchmark page then compares them against normal routing.", None),
+     "This free site does not create new Gemini runs. Baseline rows already in routing_logs are compared "
+     "on the benchmark page.", None),
     ("Does the dashboard change my data?",
-     "No. The database is opened read-only. The only files the site can write are contact_messages.jsonl and, "
-     "with your consent, utm_log.jsonl.", None),
-    ("How do I password-protect a public deployment?",
-     "Set a password before launching. The login form has a show/hide eye on the password field.",
-     "export CARBON_CASCADE_PASSWORD='choose-a-long-passphrase'\nstreamlit run dashboard.py"),
+     "Analytics views open the database read-only. The Playground records completed local or demo runs in "
+     "routing_logs through the project's existing logger. The site can also write "
+     "contact_messages.jsonl and, with your consent, utm_log.jsonl.", None),
+    ("How do I get access to this site?",
+     "Choose Create account with your email and a password. New accounts are viewers and can read "
+     "every analytics view. Passwords are stored only as salted PBKDF2 hashes.", None),
+    ("Who can use the Playground?",
+     "Every signed-in account can use the interactive Playground for free. Runs are rate-limited and "
+     "recorded in routing_logs. Admins additionally control the data source and user roles.", None),
 ]
 
 
@@ -379,6 +449,7 @@ def _entries() -> list[dict]:
 
 
 def search(query: str) -> list[dict]:
+    query = query[:200]
     tokens = re.findall(r"[a-z0-9]+", query.lower())
     if not tokens:
         return []
@@ -441,12 +512,19 @@ TOPICS = ["General question", "Bug report", "Collaboration", "Judging or press"]
 
 def validate_contact(name: str, email: str, message: str) -> list[str]:
     errors = []
-    if len(name.strip()) < 2:
+    name, email, message = name.strip(), email.strip(), message.strip()
+    if len(name) < 2:
         errors.append("Enter your name.")
-    if not _EMAIL.match(email.strip()):
+    if len(name) > 80:
+        errors.append("Keep your name under 80 characters.")
+    if not _EMAIL.match(email):
         errors.append("Enter a valid email address.")
-    if len(message.strip()) < 10:
+    if len(email) > 120:
+        errors.append("Keep your email under 120 characters.")
+    if len(message) < 10:
         errors.append("The message needs at least 10 characters.")
+    if len(message) > 1000:
+        errors.append("Keep the message under 1,000 characters.")
     return errors
 
 
@@ -484,6 +562,10 @@ def contact_popover() -> None:
         if st.session_state.get("contact_count", 0) >= 5:
             error_state("Message limit reached", "You can send up to 5 messages per visit.")
             return
+        now = time.time()
+        if now - float(st.session_state.get("contact_last_ts", 0) or 0) < 3:
+            error_state("Please wait", "Try again in a few seconds.")
+            return
         with st.form("contact_form", border=False):
             name = st.text_input("Name", max_chars=80)
             email = st.text_input("Email", max_chars=120)
@@ -491,6 +573,7 @@ def contact_popover() -> None:
             message = st.text_area("Message", max_chars=1000, height=120)
             submitted = st.form_submit_button("Review and send")
         if submitted:
+            st.session_state["contact_last_ts"] = now
             errors = validate_contact(name, email, message)
             if errors:
                 error_state("Check the form", " ".join(errors))
@@ -500,78 +583,427 @@ def contact_popover() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Password gate (feature 9). Streamlit's password field has a built-in show/hide eye.
+# Accounts, sessions, sign-in and sign-up (feature 9)
 # --------------------------------------------------------------------------- #
+
+# Compatibility aliases for the original single-password implementation.
+_PBKDF2_PREFIX = accounts.HASH_PREFIX
+_PBKDF2_ITERATIONS = accounts.ITERATIONS
+
+_LOGIN_WINDOW = 300
+_LOGIN_MAX = 10
+_SIGNUP_WINDOW = 3600
+_SIGNUP_MAX = 5
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+_SIGNUP_ATTEMPTS: dict[str, list[float]] = {}
+_BOOTSTRAPPED = False
+
+
+def _setting(name: str) -> str:
+    return config.get_setting(name)
+
+
+def _password_hash() -> str:
+    return _setting("CARBON_CASCADE_PASSWORD_HASH")
 
 
 def _password() -> str:
-    value = os.environ.get("CARBON_CASCADE_PASSWORD", "")
-    if not value:
-        try:
-            value = str(st.secrets.get("CARBON_CASCADE_PASSWORD", ""))
-        except Exception:
-            value = ""
-    return value
+    return _setting("CARBON_CASCADE_PASSWORD")
 
 
-def _token(password: str) -> str:
-    return hmac.new(password.encode(), b"carbon-cascade-auth", hashlib.sha256).hexdigest()
+def _auth_configured() -> bool:
+    """True when at least one way to sign in exists."""
+    if _password_hash() or _password():
+        return True
+    try:
+        return bool(accounts.list_users())
+    except Exception:
+        return False
+
+
+def _require_auth() -> bool:
+    """Authentication is on when configured, and can be forced with an env flag."""
+    raw = _setting("CARBON_CASCADE_REQUIRE_AUTH").lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return _auth_configured()
+
+
+def _session_hours() -> float:
+    try:
+        value = float(_setting("CARBON_CASCADE_SESSION_HOURS") or 8)
+    except ValueError:
+        return 8.0
+    return min(max(value, 0.25), 24.0)
+
+
+def _secret() -> str:
+    return _setting("CARBON_CASCADE_SECRET") or _password_hash() or _password()
+
+
+def _sign(secret: str, payload: str) -> str:
+    return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _token(user: dict | None = None) -> str:
+    """Signed per-user token; includes a password version so old sessions die."""
+    secret = _secret()
+    if not secret:
+        return ""
+    if user is None:  # compatibility default: the bootstrap administrator
+        user = {"id": 0, "role": "admin"}
+    expires = int(time.time() + _session_hours() * 3600)
+    version = int(user.get("password_changed_at") or 0)
+    payload = (
+        f"v3:{int(user.get('id') or 0)}:{user.get('role') or 'viewer'}:"
+        f"{expires}:{version}"
+    )
+    return f"{payload}:{_sign(secret, payload)}"
+
+
+def _token_identity(token: str | None) -> tuple[int, str] | None:
+    """Return (user id, role) from a valid, unexpired, current token."""
+    secret = _secret()
+    if not secret or not token:
+        return None
+    try:
+        parts = token.split(":")
+        if len(parts) != 6 or parts[0] != "v3":
+            return None
+        _, uid_s, role, expires_s, version_s, signature = parts
+        if role not in accounts.ROLES:
+            return None
+        if int(expires_s) < int(time.time()):
+            return None
+        uid = int(uid_s)
+        stored = accounts.get_user(uid)
+        if stored and int(stored.get("password_changed_at") or 0) != int(version_s):
+            return None  # password was changed after this token was issued
+        payload = f"v3:{uid_s}:{role}:{expires_s}:{version_s}"
+        if not hmac.compare_digest(signature, _sign(secret, payload)):
+            return None
+        return uid, role
+    except (ValueError, TypeError):
+        return None
+
+
+def _valid_token(token: str | None) -> bool:
+    return _token_identity(token) is not None
+
+
+def _login_key() -> str:
+    try:
+        return str(st.context.ip_address or "local")
+    except Exception:
+        return "local"
+
+
+def _recent_attempts(store: dict, key: str, window: float) -> list[float]:
+    now = time.time()
+    recent = [t for t in store.get(key, []) if now - t < window]
+    store[key] = recent
+    return recent
+
+
+def _attempt_count(store: dict, key: str, window: float) -> int:
+    return len(_recent_attempts(store, key, window))
+
+
+def _record_attempt(store: dict, key: str, window: float = _LOGIN_WINDOW) -> int:
+    recent = _recent_attempts(store, key, window)
+    recent.append(time.time())
+    while len(store) > 2000:  # bound memory if an attacker rotates source IPs
+        store.pop(next(iter(store)), None)
+    return len(recent)
+
+
+def _clear_attempts(store: dict, key: str) -> None:
+    store.pop(key, None)
+
+
+def current_user() -> dict | None:
+    if not st.session_state.get("authed"):
+        return None
+    user = st.session_state.get("user")
+    return user if isinstance(user, dict) and user.get("id") else None
+
+
+def is_admin() -> bool:
+    user = current_user()
+    return bool(user and user.get("role") == "admin")
+
+
+def _set_session(user: dict | None, *, at: float, signed_out: bool,
+                 reset_attempts: bool = True) -> None:
+    state = {
+        "authed": bool(user), "authed_at": at if user else 0,
+        "user": user, "signed_out": signed_out,
+    }
+    if reset_attempts:
+        state.update(login_fails=0, login_lock_until=0)
+    st.session_state.update(state)
+
+
+def _sign_out(quiet: bool = False) -> None:
+    _set_session(None, at=0, signed_out=True)
+    queue_cookie(AUTH_COOKIE, "", -1)
+    if not quiet:
+        st.rerun()
+
+
+def _restore_from_cookie() -> dict | None:
+    identity = _token_identity(_cookie(AUTH_COOKIE))
+    if not identity:
+        return None
+    uid, role = identity
+    user = accounts.get_user(uid)
+    if not user or not user["active"] or user["role"] != role:
+        return None
+    return user
+
+
+def _start_session(user: dict) -> None:
+    _set_session(user, at=time.time(), signed_out=False)
+    queue_cookie(AUTH_COOKIE, _token(user), _session_hours() / 24)
+
+
+def _render_auth_ui() -> None:
+    key = _login_key()
+    now = time.time()
+    lock_until = float(st.session_state.get("login_lock_until", 0) or 0)
+    locked_out = (
+        lock_until > now
+        or _attempt_count(_LOGIN_ATTEMPTS, key, _LOGIN_WINDOW) >= _LOGIN_MAX
+    )
+    with st.container(key="login_card"):
+        st.markdown(
+            '<div class="page-head"><div class="page-eyebrow"><b>00</b><i></i><span>account</span></div>'
+            '<div class="page-title-row"><h1>Welcome to Carbon Cascade</h1></div>'
+            '<p>Sign in to explore the dashboard, or create a free viewer account. '
+            'The interactive Playground is open to every signed-in account and never spends credits.</p></div>',
+            unsafe_allow_html=True,
+        )
+        signin_tab, signup_tab = st.tabs(["Sign in", "Create account"])
+        with signin_tab:
+            if locked_out:
+                wait = max(1, int(lock_until - now)) if lock_until > now else _LOGIN_WINDOW
+                error_state("Too many attempts", f"Try again in about {wait} seconds.")
+            else:
+                with st.form("signin_form", border=False):
+                    email = st.text_input(
+                        "Email", key="signin_email", autocomplete="email",
+                        placeholder="you@example.com",
+                    )
+                    entered = st.text_input(
+                        "Password", type="password", key="signin_pw",
+                        autocomplete="current-password",
+                    )
+                    go = st.form_submit_button(
+                        "Sign in", type="primary", use_container_width=True
+                    )
+                if go:
+                    user = accounts.authenticate(email, entered)
+                    if user:
+                        _clear_attempts(_LOGIN_ATTEMPTS, key)
+                        _start_session(user)
+                        st.toast("Signed in. Welcome back!", icon=":material/login:")
+                        st.rerun()
+                    else:
+                        fails = _record_attempt(_LOGIN_ATTEMPTS, key)
+                        if fails >= _LOGIN_MAX:
+                            st.session_state["login_lock_until"] = now + _LOGIN_WINDOW
+                            error_state("Too many attempts", "Try again in 5 minutes.")
+                        else:
+                            time.sleep(0.4)
+                            error_state(
+                                "Could not sign in",
+                                "Check your email and password. "
+                                f"{max(1, _LOGIN_MAX - fails)} attempts remaining.",
+                            )
+        with signup_tab:
+            if _attempt_count(_SIGNUP_ATTEMPTS, key, _SIGNUP_WINDOW) >= _SIGNUP_MAX:
+                error_state(
+                    "Sign-up limit reached",
+                    "You can create up to 5 accounts per hour. Try again later.",
+                )
+            else:
+                st.caption(
+                    f"Viewer accounts can browse all seven read-only views. "
+                    f"Passwords need at least {accounts.MIN_PASSWORD} characters."
+                )
+                with st.form("signup_form", border=False):
+                    new_email = st.text_input(
+                        "Email", key="signup_email", autocomplete="email",
+                        placeholder="you@example.com",
+                    )
+                    new_pw = st.text_input(
+                        "Password", type="password", key="signup_pw",
+                        autocomplete="new-password",
+                    )
+                    confirm = st.text_input(
+                        "Confirm password", type="password", key="signup_confirm",
+                        autocomplete="new-password",
+                    )
+                    create = st.form_submit_button(
+                        "Create my account", type="primary", use_container_width=True
+                    )
+                if create:
+                    _record_attempt(_SIGNUP_ATTEMPTS, key, _SIGNUP_WINDOW)
+                    if new_pw != confirm:
+                        error_state("Passwords do not match", "Enter the same password twice.")
+                    else:
+                        try:
+                            user = accounts.create_user(new_email, new_pw)
+                        except ValueError:
+                            # Generic message: do not reveal whether an email exists.
+                            error_state(
+                                "Account not created",
+                                "Check the details, or sign in if you already registered.",
+                            )
+                        else:
+                            _start_session(user)
+                            st.toast("Account created. Welcome!", icon=":material/check_circle:")
+                            st.rerun()
 
 
 def auth_gate() -> bool:
-    """True when the dashboard may be shown. Open if no password is configured."""
-    password = _password()
-    if not password or st.session_state.get("authed"):
+    """True when the dashboard may be shown. Fails closed when auth is required."""
+    global _BOOTSTRAPPED
+    if not _require_auth():
         return True
-    cookie = _cookie(AUTH_COOKIE)
-    if not st.session_state.get("locked") and cookie and hmac.compare_digest(cookie, _token(password)):
-        st.session_state["authed"] = True
+    if not _BOOTSTRAPPED:
+        try:
+            accounts.bootstrap_admin()
+            _BOOTSTRAPPED = True
+        except Exception:
+            logging.exception("Could not initialise user accounts")
+    if not _auth_configured():
+        st.error(
+            "Authentication is required, but no accounts are configured. "
+            "Set CARBON_CASCADE_PASSWORD_HASH to seed the first admin."
+        )
+        return False
+
+    now = time.time()
+    authed_at = float(st.session_state.get("authed_at", 0) or 0)
+    if st.session_state.get("authed"):
+        if not authed_at or now - authed_at > _session_hours() * 3600:
+            _sign_out(quiet=True)
+        else:
+            user = current_user()
+            live = accounts.get_user(user["id"]) if user else None
+            if not live or not live["active"]:
+                _sign_out(quiet=True)
+            else:
+                st.session_state["user"] = live  # reflect role changes immediately
+
+    if st.session_state.get("authed") and current_user():
         return True
 
-    with st.container(key="login_card"):
-        st.markdown('<div class="page-head"><div class="page-eyebrow"><b>00</b><i></i><span>restricted</span></div>'
-                    '<div class="page-title-row"><h1>Unlock dashboard</h1></div>'
-                    '<p>This deployment is protected. Enter the access password to continue.</p></div>',
-                    unsafe_allow_html=True)
-        locked_out = st.session_state.get("login_fails", 0) >= 5
-        with st.form("login_form", border=False):
-            entered = st.text_input("Password", type="password", key="login_pw")
-            go_btn = st.form_submit_button("Unlock", disabled=locked_out)
-        if locked_out:
-            error_state("Too many attempts", "Reload the page to try again.")
-        elif go_btn:
-            if hmac.compare_digest(entered.encode(), password.encode()):
-                st.session_state.update(authed=True, locked=False, login_fails=0)
-                queue_cookie(AUTH_COOKIE, _token(password), 0.34)
-                st.toast("Unlocked", icon=":material/lock_open:")
-                st.rerun()
-            else:
-                st.session_state["login_fails"] = st.session_state.get("login_fails", 0) + 1
-                time.sleep(1)
-                error_state("Incorrect password", "Check the password and try again.")
+    if not st.session_state.get("signed_out"):
+        restored = _restore_from_cookie()
+        if restored:
+            _set_session(restored, at=now, signed_out=False, reset_attempts=False)
+            return True
+
+    _render_auth_ui()
     return False
 
 
-@_dialog("Lock the dashboard?")
-def confirm_lock() -> None:
-    st.write("You will need the password again to view the data.")
+@_dialog("My account")
+def account_dialog() -> None:
+    user = current_user()
+    if not user:
+        return
+    st.write(f"Signed in as **{html.escape(user['email'])}** · {user['role']}")
+    st.divider()
+    with st.form("change_password_form", border=False):
+        current = st.text_input(
+            "Current password", type="password", key="pw_current",
+            autocomplete="current-password",
+        )
+        new_pw = st.text_input(
+            "New password", type="password", key="pw_new", autocomplete="new-password",
+            help=f"At least {accounts.MIN_PASSWORD} characters.",
+        )
+        confirm = st.text_input(
+            "Confirm new password", type="password", key="pw_confirm",
+            autocomplete="new-password",
+        )
+        if st.form_submit_button("Update password", type="primary"):
+            if new_pw != confirm:
+                error_state("Passwords do not match", "Enter the same new password twice.")
+            elif accounts.change_password(user["id"], current, new_pw):
+                st.session_state["password_updated"] = True
+                st.rerun()
+            else:
+                error_state(
+                    "Password not changed", "Your current password did not match."
+                )
+
+
+@_dialog("Manage users")
+def manage_accounts_dialog() -> None:
+    if not is_admin():
+        return
+    st.write(
+        "Viewer accounts can use the Playground and read every analytics view. "
+        "Set a person to **admin** to unlock data controls and user management."
+    )
+    me = current_user()
+    for user in accounts.list_users():
+        if me and user["id"] == me["id"]:
+            st.markdown(
+                f"**{html.escape(user['email'])}** · you · {user['role']}"
+            )
+            continue
+        with st.container(border=True):
+            st.markdown(f"**{html.escape(user['email'])}**")
+            c1, c2 = st.columns(2)
+            role = c1.selectbox(
+                "Role", accounts.ROLES, index=accounts.ROLES.index(user["role"]),
+                key=f"user_role_{user['id']}",
+            )
+            active = c2.toggle("Active", value=user["active"], key=f"user_active_{user['id']}")
+            if st.button("Save changes", key=f"user_save_{user['id']}"):
+                accounts.set_role(user["id"], role)
+                accounts.set_active(user["id"], active)
+                st.toast("Account updated.", icon=":material/check_circle:")
+                st.rerun()
+
+
+@_dialog("Sign out?")
+def confirm_signout() -> None:
+    st.write("You will need to sign in again to view the dashboard.")
     c1, c2 = st.columns(2)
-    if c1.button("Lock", type="primary", key="lock_yes"):
-        st.session_state.update(authed=False, locked=True)
-        queue_cookie(AUTH_COOKIE, "", -1)
-        st.rerun()
-    if c2.button("Cancel", key="lock_no"):
+    if c1.button("Sign out", type="primary", key="signout_yes"):
+        _sign_out()
+    if c2.button("Cancel", key="signout_no"):
         st.rerun()
 
 
 def databar_extras(carry: dict) -> None:
-    """Search, theme toggle, contact and lock buttons for the existing top data bar."""
+    """Search, theme, contact and account controls for the existing top data bar."""
     search_popover(carry)
     theme_button()
     contact_popover()
-    if _password() and st.session_state.get("authed"):
-        if st.button("Lock", icon=":material/lock:", key="lock_btn", width="content"):
-            confirm_lock()
+    if st.session_state.pop("password_updated", False):
+        st.toast("Password updated.", icon=":material/check_circle:")
+    if current_user():
+        if st.button(
+            "My account", icon=":material/person:", key="account_btn", width="content"
+        ):
+            account_dialog()
+        if is_admin() and st.button(
+            "Manage users", icon=":material/group:", key="admin_btn", width="content"
+        ):
+            manage_accounts_dialog()
+        if st.button(
+            "Sign out", icon=":material/logout:", key="signout_btn", width="content"
+        ):
+            confirm_signout()
 
 
 # --------------------------------------------------------------------------- #
@@ -648,9 +1080,10 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
   box-shadow: 0 18px 44px rgba(37, 59, 55, .18); animation: cc-in 240ms var(--ease) backwards; }
 .st-key-cookie_banner p { font-size: 12px; line-height: 18px; margin: 0 0 8px; }
 
-/* 9 login card */
-.st-key-login_card { max-width: 440px; margin: 10vh auto 0; padding: 22px 24px; border: 1px solid var(--line);
+/* 9 account card */
+.st-key-login_card { max-width: 560px; margin: 8vh auto 0; padding: 22px 24px; border: 1px solid var(--line);
   border-radius: var(--radius); background: var(--surface); }
+.st-key-login_card [data-testid="stTabs"] [role="tab"] { font-size: 13px; font-weight: 600; }
 .stApp [data-testid="stForm"] { border: 0; padding: 0; }
 
 /* 19 error and 20 success states, reusing the empty-state layout */
@@ -660,7 +1093,6 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 .empty-state.is-success .empty-mark { background: var(--moss); color: #fff; border-color: var(--moss); }
 .note.bad::before { content: "Error"; display: inline-block; margin-right: 8px; padding: 0 6px;
   font: 600 9px var(--mono); letter-spacing: .1em; text-transform: uppercase; background: var(--ink); color: #F5F3EA; border-radius: 2px; }
-.note.ok { border-left-color: var(--moss); }
 
 /* 1 search results */
 .search-hits { display: grid; gap: 2px; min-width: 280px; }

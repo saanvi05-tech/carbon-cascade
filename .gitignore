@@ -17,6 +17,31 @@ venv/
 emissions.csv
 *.log
 
+# Local data, exports and backups
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.bak
+*.bak.*
+*.csv
+*.jsonl
+backups/
+*_backup.py
+dashboard_backup_before_*.py
+dashboard_before_*.py
+gpu_monitor_backup.py
+contact_messages.jsonl
+utm_log.jsonl
+_archive/
+.admin-password.txt
+python
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+
 # IDE files
 .vscode/
 .idea/

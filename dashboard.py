@@ -2,9 +2,10 @@
 CARBON CASCADE - Command center dashboard
 Intelligence That Thinks Green.
 
-A read-only Streamlit dashboard over the existing `routing_logs` SQLite table.
-It never writes to the database, never calls the router or any model provider,
-and never invents a measurement: anything missing is shown as N/A.
+A Streamlit dashboard for Carbon Cascade analytics and interactive inference.
+Analytics views read the existing `routing_logs` SQLite table. The Playground
+calls the existing router/providers and logs inference results through router.py.
+It never invents a measurement: anything missing is shown as N/A.
 
 Run:   streamlit run dashboard.py
 Setup: optionally point at a database with the CARBON_CASCADE_DB environment
@@ -21,10 +22,11 @@ Measurement rules enforced here
 
 from __future__ import annotations
 
-import glob
 import html
+import logging
 import os
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
@@ -36,6 +38,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import site_features as sf
+from security_utils import APP_ROOT, csv_safe, safe_db_path
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -51,11 +54,9 @@ st.set_page_config(
 C = {
     "bg": "#F5F3EA",
     "panel": "#FFFFFF",
-    "panel2": "#DDE8DC",
     "line": "#D9E0D7",
     "text": "#253B37",
     "secondary": "#66776C",
-    "muted": "#829B87",
     "green": "#829B87",
     "cyan": "#BFD4D8",
     "blue": "#E8E1F2",
@@ -68,12 +69,12 @@ CHART_COLORS = [C["text"], C["green"], C["cyan"], C["blue"], C["secondary"]]
 
 REPO_URL = "https://github.com/saanvi05-tech/carbon-cascade"
 ISSUES_URL = f"{REPO_URL}/issues"
-README_URL = f"{REPO_URL}#readme"
-RELEASES_URL = f"{REPO_URL}/releases"
 
 LOCAL = "Local Qwen"
 CLOUD = "Cloud Gemini"
 UNKNOWN = "Unknown"
+FAILED_STATUS = "Failed"
+SUCCESS_STATUSES = ("Success", "Fallback", "Escalated")
 TIER_COLORS = {LOCAL: C["green"], CLOUD: C["cyan"], UNKNOWN: C["grey"]}
 COMPLEXITY_ORDER = ["Simple", "Moderate", "Complex", "Unknown"]
 COMPLEXITY_COLORS = {
@@ -137,11 +138,9 @@ CSS = """
   --moss: #829B87;
   --text: #253B37;
   --secondary: #66776C;
+  --caption: #5C6E63;
   --white: #FFFFFF;
   --local: #829B87;
-  --cloud: #BFD4D8;
-  --cloud-deep: #E8E1F2;
-  --warn: #E8E1F2;
   --bad: #253B37;
   --sans: 'Inter Tight', system-ui, sans-serif;
   --serif: 'Instrument Serif', Georgia, serif;
@@ -149,7 +148,6 @@ CSS = """
   --ease: cubic-bezier(.22, 1, .36, 1);
   --radius: 4px;
   --radius-sm: 2px;
-  --hairline: rgba(37, 59, 55, .12);
   --wash: rgba(37, 59, 55, .025);
 }
 
@@ -161,13 +159,13 @@ html, body { overflow-x: hidden; }
 .stApp p, .stApp label, .stApp input, .stApp textarea, .stApp button,
 .stApp select, .stApp li, .stApp a,
 .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6 { font-family: var(--sans); }
-.stApp :is(code, pre, kbd, .mono, .hero-kicker, .hero-meta, .kpi-label,
-  .kpi-value, .kpi-delta, .ledger, .tag, .stage .row b, .page-meta,
-  .page-eyebrow, .db-chip, .head-status, .nav-item i,
-  .share-row b, .instrument span, .hero-side-head, .hero-legend,
+.stApp [data-testid="stCaptionContainer"] { opacity: 1; }
+.stApp [data-testid="stCaptionContainer"] p { color: var(--caption); }
+.stApp :is(code, pre, kbd, .kpi-label, .kpi-value, .kpi-delta,
+  .tag, .stage .row b, .page-meta, .page-eyebrow, .db-chip,
+  .head-status, .nav-item i, .share-row b,
   .lead-label, .lead-value, .lead-sub, .panel-note, .chart-axis, .legend,
-  .dark-value, .dark-copy, .split-row, .flow-step, .band-label, .band-value,
-  .band-foot, .filters, .filter, .table-foot, .principle b) {
+  .dark-value, .dark-copy, .split-row, .flow-step) {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
@@ -229,7 +227,6 @@ footer { visibility: hidden; }
   border-radius: 1px; background: var(--sage);
 }
 .brand:hover .brand-mark-frame { transform: translateY(-1px); box-shadow: 3px 3px 0 var(--sage); }
-.brand-mark { display: none; }
 .brand-copy { min-width: 0; }
 .brand-title { display: block; font-size: 12px; font-weight: 600; line-height: 16px;
   letter-spacing: .14em; text-transform: uppercase; }
@@ -465,7 +462,6 @@ footer { visibility: hidden; }
 .bar { flex: 1; min-height: 3px; border-radius: 2px 2px 0 0; background: var(--mist); }
 .bar.local { background: var(--local); }
 .bar.cloud { background: var(--lavender); }
-.bar.focus { background: var(--ink); }
 .chart-axis { display: flex; justify-content: space-between; margin-top: 8px;
   color: var(--text); font-size: 9px; letter-spacing: .06em; }
 .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px;
@@ -495,8 +491,6 @@ footer { visibility: hidden; }
 .flow-step b { color: var(--text); font-weight: 600; }
 .flow-step span { color: var(--text); font-family: var(--sans); }
 .flow-step em { color: var(--text); font-style: normal; font-weight: 500; }
-.hero-kicker, .instrument, .hero-split, .hero-legend, .ledger, .ledger-row,
-.ledger-head { display: none; }
 
 /* Page header and sections ---------------------------------------------- */
 .page-head { margin: 20px 0 6px; }
@@ -600,7 +594,6 @@ footer { visibility: hidden; }
 .layer h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .layer h2::before { content: "— "; color: var(--ink); }
 .layer p { margin: 0; color: var(--text); font-size: 12px; line-height: 18px; }
-.layer-link { display: none; }
 .tag { display: inline-block; margin: 0 4px 4px 0; padding: 2px 6px;
   border: 1px solid var(--line); border-radius: var(--radius-sm);
   background: var(--sage); color: var(--text);
@@ -706,8 +699,6 @@ footer { visibility: hidden; }
 
 
 # --------------------------------------------------------------------------- #
-# Formatting helpers
-# --------------------------------------------------------------------------- #
 # Formatting helpers (missing -> "N/A", never 0)
 # --------------------------------------------------------------------------- #
 
@@ -738,14 +729,30 @@ def rgba(hex_color: str, alpha: float) -> str:
 # Database access (read-only)
 # --------------------------------------------------------------------------- #
 
+def _safe_db_path(path: str, *, allow_env: bool = False) -> str:
+    return safe_db_path(path, APP_ROOT, allow_env=allow_env)
+
+
+def _ro_connection(path: str):
+    """Validated, read-only SQLite connection; None means the path is not allowed."""
+    safe = _safe_db_path(path, allow_env=True)
+    if not safe:
+        return None
+    uri = f"file:{Path(safe).as_posix()}?mode=ro"
+    return closing(sqlite3.connect(uri, uri=True))
+
+
 def _has_routing_logs(path: str) -> bool:
+    connection = _ro_connection(path)
+    if connection is None:
+        return False
     try:
-        with closing(sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True)) as con:
+        with connection as con:
             row = con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='routing_logs'"
             ).fetchone()
             return row is not None
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ValueError):
         return False
 
 
@@ -764,30 +771,36 @@ def _db_candidates():
     except Exception:
         pass
     yield from ("carbon_cascade.db", "routing_logs.db", "carbon.db", "logs.db")
-    yield from sorted(glob.glob("*.db") + glob.glob("data/*.db") + glob.glob("*.sqlite*"))
+    yield from sorted(
+        str(p)
+        for pattern in ("*.db", "data/*.db", "*.sqlite*")
+        for p in APP_ROOT.glob(pattern)
+    )
 
 
 def discover_db() -> str:
     for candidate in _db_candidates():
-        if os.path.isfile(candidate) and _has_routing_logs(candidate):
-            return candidate
+        safe = _safe_db_path(candidate, allow_env=True)
+        if safe and _has_routing_logs(safe):
+            return safe
     return ""
 
 
 @st.cache_data(ttl=30, show_spinner=False)
 def load_logs(db_path: str, limit: int, refresh_token: int) -> pd.DataFrame:
     """Read the newest `limit` rows. `refresh_token` busts the cache on demand."""
-    if not os.path.isfile(db_path):
+    connection = _ro_connection(db_path)
+    if connection is None:
         raise FileNotFoundError(db_path)
-    uri = f"file:{Path(db_path).resolve().as_posix()}?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as con:
+    limit = max(1, min(200_000, int(limit)))
+    with connection as con:
         exists = con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='routing_logs'"
         ).fetchone()
         if not exists:
             raise LookupError("The database has no routing_logs table.")
         return pd.read_sql_query(
-            "SELECT * FROM routing_logs ORDER BY rowid DESC LIMIT ?", con, params=(int(limit),)
+            "SELECT * FROM routing_logs ORDER BY rowid DESC LIMIT ?", con, params=(limit,)
         )
 
 
@@ -864,9 +877,9 @@ def group_metrics(d: pd.DataFrame) -> dict:
     """Every number the comparison tables and charts need for one group of rows."""
     n = len(d)
     known = int((d["status_n"] != "Unknown").sum())
-    failed = int((d["status_n"] == "Failed").sum())
-    succeeded = int(d["status_n"].isin(["Success", "Fallback", "Escalated"]).sum())
-    lat = d.loc[d["status_n"] != "Failed", "latency_ms"].dropna()
+    failed = int((d["status_n"] == FAILED_STATUS).sum())
+    succeeded = int(d["status_n"].isin(SUCCESS_STATUSES).sum())
+    lat = d.loc[d["status_n"] != FAILED_STATUS, "latency_ms"].dropna()
     en = d["energy_wh"].dropna()
     q_pass, q_fail = int((d["quality_n"] == "Pass").sum()), int((d["quality_n"] == "Fail").sum())
     tier_known = int(d["tier"].isin([LOCAL, CLOUD]).sum())
@@ -935,11 +948,33 @@ def trend_label(df: pd.DataFrame, fn, min_rows: int = 5) -> str:
     return f"{'up' if pct >= 0 else 'down'} {abs(pct):.1f}% vs prior 7 days"
 
 
-def time_bucket(df: pd.DataFrame, col: str = "ts") -> pd.Series:
-    """Hourly buckets for short spans, daily for longer ones."""
+SHORT_SPAN = pd.Timedelta(days=2)
+
+
+def _short_span(df: pd.DataFrame, col: str = "ts") -> bool:
     t = df[col]
     span = (t.max() - t.min()) if t.notna().any() else pd.Timedelta(0)
-    return t.dt.floor("60min" if span <= pd.Timedelta(days=2) else "D")
+    return bool(span <= SHORT_SPAN)
+
+
+def time_bucket(df: pd.DataFrame, col: str = "ts") -> pd.Series:
+    """Hourly buckets for short spans, daily for longer ones."""
+    return df[col].dt.floor("60min" if _short_span(df, col) else "D")
+
+
+def latest_label(df: pd.DataFrame) -> str:
+    """Human-readable newest timestamp, or N/A when no readable timestamp exists."""
+    latest = df["ts"].max() if len(df) and "ts" in df else pd.NaT
+    return latest.strftime("%Y-%m-%d %H:%M") if pd.notna(latest) else "N/A"
+
+
+def local_share(df: pd.DataFrame) -> tuple[int, int, int]:
+    """Counts of local, cloud and known routed requests; missing tiers stay uncounted."""
+    if not len(df):
+        return 0, 0, 0
+    local = int((df["tier"] == LOCAL).sum())
+    cloud = int((df["tier"] == CLOUD).sum())
+    return local, cloud, local + cloud
 
 
 # --------------------------------------------------------------------------- #
@@ -963,6 +998,12 @@ def show_table(
     if height:
         kwargs["height"] = height
     st.dataframe(data, width="stretch", **kwargs)
+
+
+def download_csv(frame: pd.DataFrame, filename: str, label: str) -> None:
+    """Export a CSV with spreadsheet formulas neutralised."""
+    payload = csv_safe(frame).to_csv(index=False).encode("utf-8")
+    st.download_button(label, payload, filename, "text/csv")
 
 
 def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go.Figure:
@@ -1089,14 +1130,11 @@ def empty_state(message: str) -> None:
     )
 
 
-def hero(db_path: str, df: pd.DataFrame) -> None:
+def hero(df: pd.DataFrame) -> None:
     """Data-only landing workspace: lead metrics, real CSS bars, routing split, flow."""
     n_rows = len(df)
-    latest = df["ts"].max() if n_rows else pd.NaT
-    latest_txt = latest.strftime("%Y-%m-%d %H:%M") if pd.notna(latest) else "N/A"
-    local = int((df["tier"] == LOCAL).sum())
-    cloud = int((df["tier"] == CLOUD).sum())
-    known = local + cloud
+    latest_txt = latest_label(df)
+    local, cloud, known = local_share(df)
     local_pct = local / known * 100 if known else np.nan
     cloud_pct = cloud / known * 100 if known else np.nan
     other_pct = 100 - local_pct - cloud_pct if known and pd.notna(local_pct) else np.nan
@@ -1107,8 +1145,7 @@ def hero(db_path: str, df: pd.DataFrame) -> None:
     bucket_fmt = "%a %d"
     if n_rows and df["ts"].notna().any():
         d = df.dropna(subset=["ts"]).copy()
-        span = d["ts"].max() - d["ts"].min()
-        bucket_fmt = "%H:%M" if span <= pd.Timedelta(days=2) else "%a %d"
+        bucket_fmt = "%H:%M" if _short_span(d) else "%a %d"
         d["bucket"] = time_bucket(d)
         buckets = (d.groupby(["bucket", "tier"]).size()
                     .unstack(fill_value=0)
@@ -1149,7 +1186,7 @@ def hero(db_path: str, df: pd.DataFrame) -> None:
 
     classified = int((df["complexity_n"] != "Unknown").sum()) if n_rows else 0
     routed = int(df["tier"].isin([LOCAL, CLOUD]).sum()) if n_rows else 0
-    completed = int(df["status_n"].isin(["Success", "Fallback", "Escalated"]).sum()) if n_rows else 0
+    completed = int(df["status_n"].isin(SUCCESS_STATUSES).sum()) if n_rows else 0
     steps = [
         ("Received", n_rows, "var(--ink)"),
         ("Classified", classified, "var(--mist)"),
@@ -1206,11 +1243,12 @@ def page_header(title: str, subtitle: str) -> None:
     nav = st.session_state.get("nav_page", PAGES[0])
     idx = PAGES.index(nav) + 1
     slug = PAGE_SLUGS.get(nav, "")
+    meta = "interactive · live" if nav == "Playground" else "read-only · local"
     st.markdown(
         f'<div class="page-head">'
         f'<div class="page-eyebrow"><b>{idx:02d}</b><i></i><span>{html.escape(slug)}</span></div>'
         f'<div class="page-title-row"><h1>{html.escape(title)}</h1>'
-        '<span class="page-meta">read-only &middot; local</span></div>'
+        f'<span class="page-meta">{html.escape(meta)}</span></div>'
         f'<p>{html.escape(subtitle)}</p></div>',
         unsafe_allow_html=True,
     )
@@ -1222,13 +1260,13 @@ def footer() -> None:
         '<div class="foot-brand">'
         '<span class="foot-mark">CC</span>'
         '<div><b>CARBON CASCADE</b>'
-        '<p>Carbon-aware AI inference routing. Local-first, cloud only when it counts.</p>'
+        '<p>Carbon-aware AI inference routing. Local-first, free by design, no paid API calls.</p>'
         '</div></div>'
         '<nav class="foot-links" aria-label="Footer links">'
-        f'<a href="{sf.utm_url(REPO_URL, "footer", attr=True)}" target="_blank" rel="noopener" '
-        'aria-label="Repository, opens in a new tab">Repository &nearr;</a>'
-        f'<a href="{sf.utm_url(README_URL, "footer", attr=True)}" target="_blank" rel="noopener" '
-        'aria-label="README, opens in a new tab">README &nearr;</a>'
+        f'<a href="{sf.utm_url(REPO_URL, "footer", attr=True)}" target="_blank" '
+        'rel="noopener noreferrer" aria-label="Repository, opens in a new tab">Repository &nearr;</a>'
+        f'<a href="{sf.utm_url(ISSUES_URL, "footer", attr=True)}" target="_blank" '
+        'rel="noopener noreferrer" aria-label="Issues, opens in a new tab">Issues &nearr;</a>'
         '</nav></div>'
         '<div class="foot-base">'
         '<span>&copy; 2026 Carbon Cascade &middot; Last updated ' + sf.updated_html() + '</span>'
@@ -1262,9 +1300,185 @@ def bar_or_na(labels, values, title: str, fmt, colors=None, height: int = 300) -
 # Pages
 # --------------------------------------------------------------------------- #
 
+PLAYGROUND_MAX_PROMPT = 4000
+PLAYGROUND_MAX_RUNS = 10
+PLAYGROUND_WINDOW = 600
+PLAYGROUND_MIN_INTERVAL = 2.0
+
+
+def _playground_allowed() -> tuple[bool, str]:
+    """Session-level rate limit for model calls (protects API spend)."""
+    now = time.time()
+    runs = [t for t in st.session_state.get("playground_runs", []) if now - t < PLAYGROUND_WINDOW]
+    st.session_state["playground_runs"] = runs
+    if runs and now - runs[-1] < PLAYGROUND_MIN_INTERVAL:
+        return False, "Please wait a couple of seconds before running another prompt."
+    if len(runs) >= PLAYGROUND_MAX_RUNS:
+        return False, "You have reached the limit of 10 runs per 10 minutes. Try again later."
+    return True, ""
+
+
+def page_playground(embedded: bool = False) -> None:
+    """Free inference workspace: local worker first, built-in demo when needed."""
+    if embedded:
+        section(
+            "Try Carbon Cascade",
+            "Your AI workspace — ask a question, choose how it is processed, and explore the result.",
+        )
+    else:
+        page_header(
+            "Playground",
+            "Try free local routing or the built-in demo. No paid API calls and no credits are used.",
+        )
+        section("Your AI workspace", "Ask a question and see how Carbon Cascade handles it.")
+
+    # Friendly introduction and clear explanation of the two available modes.
+    with st.container(border=True):
+        st.markdown("### What would you like to explore?")
+        st.write(
+            "Type a question below. Carbon Cascade answers it locally when a worker is available, "
+            "then falls back to a clearly labeled built-in demo so the site stays free."
+        )
+        st.caption("This site never calls paid cloud APIs.")
+        mode_cards = st.columns(2)
+        with mode_cards[0]:
+            st.markdown("**⚡ Auto (free)**")
+            st.caption("Uses the local worker first, then the built-in demo if it is unavailable.")
+        with mode_cards[1]:
+            st.markdown("**💻 Local Qwen**")
+            st.caption("Uses your connected local worker; falls back to the free demo if it is offline.")
+
+        st.divider()
+        st.markdown("**1 · Choose how to run your prompt**")
+        mode_options = ["Auto (free)", "Local Qwen"]
+        saved_mode = st.session_state.get("playground_mode")
+        mode = st.selectbox(
+            "Routing mode",
+            mode_options,
+            index=mode_options.index(saved_mode) if saved_mode in mode_options else 0,
+            key="playground_mode",
+            label_visibility="collapsed",
+            help="Both modes are free. Auto uses local routing logic when a worker is connected.",
+        )
+
+        st.markdown("**2 · Start with an example, or write your own**")
+        examples = [
+            ("Electronics", "Explain how a MOSFET works in simple terms."),
+            ("Everyday science", "Why is the sky blue? Explain it in simple language."),
+            ("Technology", "Suggest three ways AI can help reduce traffic congestion."),
+        ]
+        example_cols = st.columns(3)
+        for col, (label, example) in zip(example_cols, examples):
+            with col:
+                if st.button(label, key=f"playground_example_{label}", use_container_width=True):
+                    st.session_state["playground_prompt"] = example
+
+        prompt = st.text_area(
+            "Your question",
+            placeholder="For example: Explain how a MOSFET works in simple terms.",
+            height=125,
+            max_chars=PLAYGROUND_MAX_PROMPT,
+            key="playground_prompt",
+            help="Be as specific as you like. A clear prompt usually produces a more useful answer.",
+        )
+        st.caption("Your completed inference is added to the existing routing logs. Nothing is sent to a paid API.")
+        run_clicked = st.button(
+            "Run my prompt  →",
+            type="primary",
+            key="playground_run",
+            use_container_width=True,
+        )
+
+    if run_clicked:
+        allowed, limit_reason = _playground_allowed()
+        clean_prompt = prompt.strip()
+        if not allowed:
+            st.warning(limit_reason)
+        elif not clean_prompt:
+            st.warning("Please enter a question first, or choose one of the example prompts.")
+        elif len(clean_prompt) > PLAYGROUND_MAX_PROMPT:
+            st.warning(f"Please keep your prompt under {PLAYGROUND_MAX_PROMPT:,} characters.")
+        else:
+            st.session_state.setdefault("playground_runs", []).append(time.time())
+            try:
+                with st.spinner("Working locally — no paid API calls…"):
+                    if mode == "Auto (free)":
+                        from router import route_prompt
+                        result = route_prompt(clean_prompt)
+                    else:
+                        from evaluator import check_quality
+                        from router import classify_prompt, log_result
+                        from providers import run_demo, run_local
+                        try:
+                            result = run_local(clean_prompt)
+                            fallback_reason = None
+                        except Exception:
+                            logging.warning("Local worker unavailable; using free demo")
+                            result = run_demo(clean_prompt)
+                            fallback_reason = (
+                                "Local worker unavailable; free built-in demo responder used."
+                            )
+
+                        passed, quality_reason = check_quality(
+                            clean_prompt, result.get("answer", "")
+                        )
+                        result.update({
+                            "complexity": classify_prompt(clean_prompt),
+                            "escalated": False,
+                            "quality_check": "Pass" if passed else "Fail",
+                            "routing_reason": fallback_reason or f"Manual Playground selection: {mode}",
+                            "request_status": "completed_with_fallback" if fallback_reason else "completed",
+                            "error_message": "Local worker unavailable; see server log." if fallback_reason else None,
+                            "quality_reason": quality_reason,
+                        })
+                        result = log_result(result, clean_prompt)
+
+                st.session_state["playground_last_result"] = {
+                    "prompt": clean_prompt,
+                    "mode": mode,
+                    "result": result,
+                }
+            except Exception:
+                logging.exception("Playground run failed")
+                st.error("We couldn't complete that run. Please try again.")
+
+    previous = st.session_state.get("playground_last_result")
+    if previous:
+        result = previous["result"]
+        with st.container(border=True):
+            st.markdown("### Your latest response")
+            st.caption(f"You asked: {previous['prompt']}")
+            answer = result.get("answer") or "No answer was returned."
+            st.markdown(answer)
+            st.divider()
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("AI provider", result.get("provider") or "N/A")
+            c2.metric("Model used", result.get("model") or "N/A")
+            latency = result.get("latency_ms")
+            c3.metric("Response time", f"{float(latency):,.1f} ms" if latency is not None else "N/A")
+            energy = result.get("energy_wh")
+            c4.metric("Measured GPU energy", f"{float(energy):.6g} Wh" if energy is not None else "N/A")
+
+            if result.get("co2e_g") is None:
+                st.caption("CO₂e: N/A — no measured value was returned for this inference.")
+            else:
+                st.caption(f"CO₂e: {result['co2e_g']} g")
+            st.caption(
+                f"Run mode: {previous['mode']} · "
+                f"Status: {result.get('request_status', 'completed')} · "
+                f"Quality check: {result.get('quality_check', 'N/A')}"
+            )
+            if result.get("error_message"):
+                st.caption("A provider error was recorded for this run. Details are in the server log.")
+
+
 def page_overview(df: pd.DataFrame) -> None:
+    # The Playground is open to every signed-in account; runs are rate-limited.
+    page_playground(embedded=True)
+
     n = len(df)
-    lat = df.loc[df["status_n"] != "Failed", "latency_ms"].mean()
+    lat = df.loc[df["status_n"] != FAILED_STATUS, "latency_ms"].mean()
     co2e = df["co2e_g"].sum(min_count=1)
     evaluated = int(df["quality_n"].isin(["Pass", "Fail"]).sum())
     pass_rate = int((df["quality_n"] == "Pass").sum()) / evaluated * 100 if evaluated else np.nan
@@ -1273,7 +1487,7 @@ def page_overview(df: pd.DataFrame) -> None:
     section("Summary signals", "Derived only from recorded values; missing measurements stay N/A.")
     kpi_row([
         kpi("Average latency", f_num(lat, 0, " ms"), "successful requests only", "cyan",
-            trend_label(df, lambda d: d.loc[d["status_n"] != "Failed", "latency_ms"].mean())),
+            trend_label(df, lambda d: d.loc[d["status_n"] != FAILED_STATUS, "latency_ms"].mean())),
         kpi("Quality pass rate", f_pct(pass_rate), f"{evaluated:,} evaluated", "green"),
         kpi("Recorded CO₂e", f_sig(co2e, " g"),
             f"{int(df['co2e_g'].notna().sum()):,} of {n:,} requests recorded", "amber"),
@@ -1312,7 +1526,7 @@ def page_overview(df: pd.DataFrame) -> None:
             )
 
         section("Latency over time", "Mean latency of successful requests per time bucket.")
-        ok = d[(d["status_n"] != "Failed") & d["latency_ms"].notna()]
+        ok = d[(d["status_n"] != FAILED_STATUS) & d["latency_ms"].notna()]
         if ok.empty:
             empty_state("No latency values have been recorded yet.")
         else:
@@ -1342,9 +1556,9 @@ def routing_flow(df: pd.DataFrame) -> str:
             ("Cloud Gemini", cnt(tier == CLOUD), "blue"),
         ]),
         ("Inference", [
-            ("Completed", cnt(st_n.isin(["Success", "Fallback", "Escalated"])), "green"),
+            ("Completed", cnt(st_n.isin(SUCCESS_STATUSES)), "green"),
             ("Fallback used", cnt(df["fallback_ev"]), "amber"),
-            ("Failed", cnt(st_n == "Failed"), "red"),
+            ("Failed", cnt(st_n == FAILED_STATUS), "red"),
         ]),
         ("Quality evaluation", [
             ("Passed", cnt(df["quality_n"] == "Pass"), "green"),
@@ -1353,18 +1567,16 @@ def routing_flow(df: pd.DataFrame) -> str:
         ]),
         ("Final response", [
             ("Escalated to Gemini", cnt(df["escalated_b"]), "amber"),
-            ("Served as routed", cnt(~df["escalated_b"] & (st_n != "Failed")), "green"),
+            ("Served as routed", cnt(~df["escalated_b"] & (st_n != FAILED_STATUS)), "green"),
         ]),
     ]
     parts = []
-    for i, (title, rows) in enumerate(stages):
+    for title, rows in stages:
         body = "".join(
             f'<div class="row"><span>{label}</span><b class="tone-{tone}">{value}</b></div>'
             for label, value, tone in rows
         )
         parts.append(f'<div class="stage"><h2>{title}</h2>{body}</div>')
-        if i < len(stages) - 1:
-            parts.append('<div class="conn"></div>')
     return '<div class="flow">' + "".join(parts) + "</div>"
 
 
@@ -1374,7 +1586,7 @@ def routing_sankey(df: pd.DataFrame) -> go.Figure:
     d["b"] = "Route: " + d["tier"]
     d["o"] = "Result: " + pd.Series(
         np.select(
-            [d["status_n"] == "Failed", d["escalated_b"], d["status_n"] == "Fallback"],
+            [d["status_n"] == FAILED_STATUS, d["escalated_b"], d["status_n"] == "Fallback"],
             ["Failed", "Escalated to Gemini", "Fallback used"],
             default="Completed",
         ),
@@ -1448,16 +1660,16 @@ def page_routing(df: pd.DataFrame) -> None:
 
 
 def page_energy(df: pd.DataFrame) -> None:
-    page_header("Energy and sustainability", "Measured GPU energy for local inference, and recorded CO₂e.")
+    page_header("Energy analytics", "Measured GPU energy for local inference, and recorded CO₂e.")
     if df.empty:
         return empty_state("No requests have been logged.")
 
     meas = df[df["energy_wh"].notna()]
-    valid = meas[(meas["energy_wh"] > 0) & (meas["status_n"] != "Failed")]
+    valid = meas[(meas["energy_wh"] > 0) & (meas["status_n"] != FAILED_STATUS)]
     pw = meas[meas["latency_ms"] > 0]
     avg_power = pw["energy_wh"].sum() * 3600 / (pw["latency_ms"].sum() / 1000) if len(pw) else np.nan
-    known = int(df["tier"].isin([LOCAL, CLOUD]).sum())
-    local_pct = (df["tier"] == LOCAL).sum() / known * 100 if known else np.nan
+    local, _, known = local_share(df)
+    local_pct = local / known * 100 if known else np.nan
 
     kpi_row([
         kpi("GPU energy, local inference", f_sig(meas["energy_wh"].sum(min_count=1), " Wh"),
@@ -1527,12 +1739,12 @@ def page_energy(df: pd.DataFrame) -> None:
 
 
 def page_models(df: pd.DataFrame) -> None:
-    page_header("Model performance comparison", "Qwen 2.5 1.5B running locally versus Gemini in the cloud.")
+    page_header("Model comparison", "Local Qwen versus archived cloud records.")
     if df.empty:
         return empty_state("No requests have been logged.")
     groups = {name: group_metrics(df[df["tier"] == name]) for name in (LOCAL, CLOUD) if (df["tier"] == name).any()}
     if not groups:
-        return empty_state("No request could be matched to Qwen or Gemini from its provider or model fields.")
+        return empty_state("No request could be matched to Qwen or archived cloud records from its provider or model fields.")
 
     section("Side by side")
     show_table(metrics_table(groups), hide_index=False, alt="Local and cloud model comparison")
@@ -1562,22 +1774,26 @@ def page_models(df: pd.DataFrame) -> None:
         fig.update_layout(barmode="stack", yaxis_title="Requests")
         show_chart(style_fig(fig, 320, "Quality-check results"))
     with c6:
-        lat = df[(df["status_n"] != "Failed") & df["latency_ms"].notna() & df["tier"].isin(names)]
+        lat = df[(df["status_n"] != FAILED_STATUS) & df["latency_ms"].notna() & df["tier"].isin(names)]
         if lat.empty:
             note("<b>Latency distribution</b><br>N/A - no latency values recorded.")
         else:
             fig = px.box(lat, x="tier", y="latency_ms", color="tier", color_discrete_map=TIER_COLORS)
             fig.update_layout(showlegend=False, xaxis_title=None, yaxis_title="ms")
             show_chart(style_fig(fig, 320, "Latency distribution"))
-    note("Energy and CO₂e for Gemini appear as N/A because cloud energy is neither measured nor estimated here.")
+    note("Energy and CO₂e for archived Gemini rows appear as N/A because cloud energy is neither measured nor estimated here.")
 
 
-def log_table(d: pd.DataFrame) -> pd.DataFrame:
+def log_table(d: pd.DataFrame, *, show_prompt: bool = True) -> pd.DataFrame:
     def cell(v, fmt):
         return "N/A" if pd.isna(v) else fmt(v)
 
     prompt = d["prompt"].fillna("").astype(str)
-    prompt = prompt.where(prompt.str.len() <= 90, prompt.str.slice(0, 89) + "…")
+    if show_prompt:
+        prompt = prompt.where(prompt.str.len() <= 90, prompt.str.slice(0, 89) + "…")
+    else:
+        # Viewer accounts see telemetry, never another person's prompt text.
+        prompt = pd.Series("[private]", index=d.index, dtype="object")
     return pd.DataFrame({
         "Request ID": d["row_id"],
         "Timestamp": d["ts"].dt.strftime("%Y-%m-%d %H:%M:%S").fillna("N/A"),
@@ -1600,7 +1816,7 @@ def page_logs(df: pd.DataFrame) -> None:
         return empty_state("No requests have been logged.")
 
     f1, f2, f3, f4 = st.columns(4)
-    providers = f1.multiselect("Provider", sorted(df["tier"].unique()), default=sorted(df["tier"].unique()))
+    providers = f1.multiselect("Destination", sorted(df["tier"].unique()), default=sorted(df["tier"].unique()))
     complexities = f2.multiselect("Complexity", [c for c in COMPLEXITY_ORDER if c in set(df["complexity_n"])],
                                   default=[c for c in COMPLEXITY_ORDER if c in set(df["complexity_n"])])
     statuses = f3.multiselect("Request status", sorted(df["status_n"].unique()),
@@ -1617,9 +1833,9 @@ def page_logs(df: pd.DataFrame) -> None:
 
     kpi_row([
         kpi("Matching requests", f_int(len(view)), f"of {len(df):,} loaded", "cyan"),
-        kpi("Succeeded", f_int(view["status_n"].isin(["Success", "Fallback", "Escalated"]).sum()), "", "green"),
+        kpi("Succeeded", f_int(view["status_n"].isin(SUCCESS_STATUSES).sum()), "", "green"),
         kpi("Fallback or escalated", f_int(view["status_n"].isin(["Fallback", "Escalated"]).sum()), "", "amber"),
-        kpi("Failed", f_int((view["status_n"] == "Failed").sum()), "", "red"),
+        kpi("Failed", f_int((view["status_n"] == FAILED_STATUS).sum()), "", "red"),
     ])
 
     section("Requests", "Successful, fallback or escalated, failed, and unavailable measurements")
@@ -1627,9 +1843,13 @@ def page_logs(df: pd.DataFrame) -> None:
         empty_state("No requests match these filters.")
         return
     rows = st.slider("Rows shown", 10, 500, min(100, max(10, len(view))), step=10)
-    show_table(log_table(view.head(rows)), height=520, alt="Filtered inference log rows")
-    st.download_button("Download filtered logs (CSV)", view[[c for c in EXPECTED_COLS if c not in df.attrs.get("missing", [])]].to_csv(index=False).encode("utf-8"),
-                       "carbon_cascade_logs.csv", "text/csv")
+    show_prompt = sf.is_admin()
+    show_table(log_table(view.head(rows), show_prompt=show_prompt), height=520,
+               alt="Filtered inference log rows")
+    export = view[[c for c in EXPECTED_COLS if c not in df.attrs.get("missing", [])]]
+    if not show_prompt and "prompt" in export.columns:
+        export = export.drop(columns=["prompt"])
+    download_csv(export, "carbon_cascade_logs.csv", "Download filtered logs (CSV)")
 
     errors = view[view["error_message"].notna() & (view["error_message"].astype(str).str.strip() != "")]
     if not errors.empty:
@@ -1641,7 +1861,7 @@ def page_logs(df: pd.DataFrame) -> None:
 
 
 def page_benchmark(df: pd.DataFrame) -> None:
-    page_header("Benchmark analysis", "Gemini-only baseline versus Carbon Cascade routing.")
+    page_header("Benchmark analysis", "Archived Gemini-only baseline versus Carbon Cascade routing.")
     if df.empty:
         return empty_state("No requests have been logged.")
 
@@ -1682,15 +1902,17 @@ def page_benchmark(df: pd.DataFrame) -> None:
     if lc:
         show_table(metrics_table(lc), hide_index=False, alt="Local and cloud metrics within Carbon Cascade")
     else:
-        empty_state("No Carbon Cascade requests could be matched to Qwen or Gemini.")
+        empty_state("No Carbon Cascade requests could be matched to Qwen or archived cloud records.")
 
     section("Export")
     label = "baseline" if not base.empty else "all available"
     present = [c for c in EXPECTED_COLS if c not in df.attrs.get("missing", [])]
     out = pd.concat([df[df["is_baseline"]].assign(group="Gemini-only baseline"),
                      df[~df["is_baseline"]].assign(group="Carbon Cascade")])[present + ["group"]]
-    st.download_button(f"Download benchmark records (CSV, {len(out):,} rows)",
-                       out.to_csv(index=False).encode("utf-8"), "carbon_cascade_benchmark.csv", "text/csv")
+    if not sf.is_admin() and "prompt" in out.columns:
+        out = out.drop(columns=["prompt"])
+    download_csv(out, "carbon_cascade_benchmark.csv",
+                 f"Download benchmark records (CSV, {len(out):,} rows)")
     if base.empty:
         st.caption(f"No baseline rows exist, so the export contains {label} records.")
 
@@ -1699,10 +1921,10 @@ ARCH_LAYERS = [
     ("User interface", ["Streamlit", "Custom CSS"], "Prompts go in; results and analytics come out."),
     ("Carbon Cascade router", ["Python", "router.py"], "Single entry point for every request."),
     ("Complexity classifier", ["Python", "router.py"], "Labels each prompt simple, moderate or complex."),
-    ("Routing engine", ["Python", "router.py"], "Simple and moderate go local, complex goes to Gemini, with fallback and escalation."),
-    ("Qwen local / Gemini cloud", ["Ollama", "Qwen 2.5 1.5B", "Gemini API", "providers.py"],
-     "Local inference on the GPU, cloud inference through the API."),
-    ("Quality evaluator", ["Python", "evaluator.py"], "Checks local answers and triggers Gemini escalation on failure."),
+    ("Routing engine", ["Python", "router.py"], "Every prompt goes local first; the built-in demo answers when no worker is available."),
+    ("Inference providers", ["Ollama", "Qwen 2.5 1.5B", "providers.py"],
+     "Local inference on the GPU, with a free built-in demo fallback and no paid cloud API."),
+    ("Quality evaluator", ["Python", "evaluator.py"], "Checks local answers and uses the free demo when a response fails."),
     ("SQLite database", ["SQLite", "database.py", "gpu_monitor.py", "NVML"],
      "routing_logs stores latency, GPU energy, CO₂e, routing decisions and failures."),
     ("Analytics dashboard", ["Streamlit", "Plotly", "Pandas", "dashboard.py"], "Read-only views over routing_logs."),
@@ -1712,16 +1934,15 @@ ARCH_LAYERS = [
 def page_architecture(df: pd.DataFrame | None) -> None:
     page_header("System architecture", "From prompt to dashboard, and the technology at each layer.")
     parts = []
-    for i, (title, tags, text) in enumerate(ARCH_LAYERS):
+    for title, tags, text in ARCH_LAYERS:
         tag_html = "".join(f'<span class="tag">{t}</span>' for t in tags)
         parts.append(f'<div class="layer"><h2>{title}</h2><div>{tag_html}<p>{text}</p></div></div>')
-        if i < len(ARCH_LAYERS) - 1:
-            parts.append('<div class="layer-link"></div>')
     st.markdown("".join(parts), unsafe_allow_html=True)
 
     section("Design principles")
     note("<ul>"
-         "<li>The dashboard only reads from <code>routing_logs</code>. It never writes and never calls a model.</li>"
+         "<li>Analytics views only read from <code>routing_logs</code>. The Playground uses local routing "
+         "or the free demo, records each run and never calls a paid API.</li>"
          "<li>Missing measurements display as N/A rather than 0.</li>"
          "<li>Cloud energy and CO₂e are never invented or derived here.</li>"
          "<li>Benchmark comparisons appear only when baseline records exist.</li></ul>")
@@ -1739,7 +1960,7 @@ def page_architecture(df: pd.DataFrame | None) -> None:
     })
     show_table(health, alt="Database column coverage and completeness")
     if missing:
-        note(f"Missing columns: <b>{', '.join(missing)}</b>. Dependent metrics show N/A.", "warn")
+        note(f"Missing columns: <b>{html.escape(', '.join(missing))}</b>. Dependent metrics show N/A.", "warn")
 
 
 # --------------------------------------------------------------------------- #
@@ -1793,10 +2014,9 @@ def top_nav(page: str, db_path: str, limit: int) -> None:
 
 def context_strip(db_path: str, df: pd.DataFrame) -> None:
     """One-line context on analytical pages; the full hero stays on the landing page."""
-    latest = df["ts"].max() if len(df) and "ts" in df else pd.NaT
-    latest_txt = latest.strftime("%Y-%m-%d %H:%M") if pd.notna(latest) else "N/A"
-    known = int(df["tier"].isin([LOCAL, CLOUD]).sum()) if len(df) else 0
-    local_pct = int((df["tier"] == LOCAL).sum()) / known * 100 if known else np.nan
+    latest_txt = latest_label(df)
+    local, _, known = local_share(df)
+    local_pct = local / known * 100 if known else np.nan
     st.html(
         '<div class="context-strip" aria-label="Current data selection">'
         f'<span><i></i><b>{len(df):,}</b> requests</span>'
@@ -1809,49 +2029,60 @@ def context_strip(db_path: str, df: pd.DataFrame) -> None:
 
 
 def _sync_db_param() -> None:
-    value = str(st.session_state.get("db_path_input", ""))
+    value = str(st.session_state.get("db_path_input", ""))[:500]
     if st.query_params.get("db") != value:
         st.query_params["db"] = value
 
 
 def _sync_limit_param() -> None:
-    value = str(int(st.session_state.get("limit_input", 20_000)))
+    try:
+        value = str(max(100, min(200_000, int(st.session_state.get("limit_input", 20_000)))))
+    except (TypeError, ValueError):
+        value = "20000"
     if st.query_params.get("limit") != value:
         st.query_params["limit"] = value
 
 
 def data_controls(db_path: str, limit: int) -> tuple[str, int]:
     """Utility bar: source, then the actions in the order users reach for them."""
+    new_db, new_limit = db_path, int(limit)
     with st.container(key="databar", horizontal=True, vertical_alignment="center"):
         st.html(
             '<div class="db-chip"><i></i><b>SQLITE</b><span>/</span>'
             f'{html.escape(Path(db_path).name if db_path else "no source")}</div>'
         )
         st.html('<div class="databar-spacer"></div>')
-        if st.button(
-            "Refresh data", icon=":material/refresh:", key="data_refresh",
-            help="Reload the newest rows from this database.", width="content",
-        ):
-            st.session_state["refresh_token"] += 1
-            st.cache_data.clear()
-            st.rerun()
-        with st.popover(
-            "Data source", icon=":material/database:", key="source_popover"
-        ):
-            new_db = st.text_input(
-                "Database path", value=db_path, key="db_path_input",
-                help="Auto-detected. Set CARBON_CASCADE_DB to override.",
-                on_change=_sync_db_param,
-            )
-            new_limit = st.number_input(
-                "Newest rows to load", 100, 200_000, int(limit), step=1_000,
-                key="limit_input", on_change=_sync_limit_param,
-            )
-            sf.copy_button(new_db, "Copy path")
-            sf.copy_button("", "Copy view link", mode="link")
+        # Data-source controls can change which file is read, so admins only.
+        if sf.is_admin():
+            if st.button(
+                "Refresh data", icon=":material/refresh:", key="data_refresh",
+                help="Reload the newest rows from this database.", width="content",
+            ):
+                st.session_state["refresh_token"] += 1
+                st.cache_data.clear()
+                st.rerun()
+            with st.popover(
+                "Data source", icon=":material/database:", key="source_popover"
+            ):
+                new_db = st.text_input(
+                    "Database path", value=db_path, key="db_path_input",
+                    help="Auto-detected. Set CARBON_CASCADE_DB to override.",
+                    on_change=_sync_db_param,
+                )
+                new_limit = st.number_input(
+                    "Newest rows to load", 100, 200_000, int(limit), step=1_000,
+                    key="limit_input", on_change=_sync_limit_param,
+                )
+                sf.copy_button(new_db, "Copy path")
+                sf.copy_button("", "Copy view link", mode="link")
         sf.databar_extras({"db": db_path, "limit": int(limit)})
         st.link_button("Repository", sf.utm_url(REPO_URL, "databar"), width="content")
-    return new_db.strip(), int(new_limit)
+    raw_db = str(new_db).strip()
+    safe_db = _safe_db_path(raw_db, allow_env=True)
+    if raw_db and not safe_db:
+        st.warning("That database must be a SQLite file inside the app folder. "
+                   "Set CARBON_CASCADE_DB_DIR to allow another folder.")
+    return safe_db, int(new_limit)
 
 
 def main() -> None:
@@ -1865,14 +2096,22 @@ def main() -> None:
     st.session_state["nav_page"] = page
 
     params = st.query_params
-    db_default = str(params.get("db") or discover_db())
+    # Viewers may not switch databases by editing the URL.
+    requested_db = str(params.get("db") or "") if sf.is_admin() else ""
+    safe_requested = _safe_db_path(requested_db, allow_env=True)
+    rejected_db = bool(requested_db and not safe_requested)
+    db_default = safe_requested or discover_db()
     try:
         limit_default = int(params.get("limit") or 20_000)
     except (TypeError, ValueError):
         limit_default = 20_000
+    limit_default = max(100, min(200_000, limit_default))
 
     top_nav(page, db_default, limit_default)
     db_path, limit = data_controls(db_default, limit_default)
+    if rejected_db:
+        st.warning("That database path is not allowed. Use a SQLite file inside the app folder, "
+                   "or set CARBON_CASCADE_DB_DIR.")
 
     df = None
     if not db_path:
@@ -1885,21 +2124,26 @@ def main() -> None:
                 df = prepare(load_logs(db_path, limit, st.session_state["refresh_token"]))
             sf.mark_loaded()
         except FileNotFoundError:
-            note(f"<b>Database not found:</b> <code>{db_path}</code>. "
+            note(f"<b>Database not found:</b> <code>{html.escape(str(db_path))}</code>. "
                  "Check the path in <b>Data source</b>.", "bad")
-        except (LookupError, sqlite3.Error) as err:
-            note(f"<b>Could not read the database.</b> {err}", "bad")
+        except (LookupError, sqlite3.Error, OSError, ValueError):
+            logging.exception("Database read failed")
+            note("<b>Could not read the database.</b> Check that the file is a valid SQLite "
+                 "database with a <code>routing_logs</code> table.", "bad")
 
     sf.main_anchor()
     if df is not None:
         if page == "Command center":
-            hero(db_path, df)
+            hero(df)
         else:
             context_strip(db_path, df)
     try:
         render_page(page, df)
-    except Exception as err:  # keep the shell alive and show a clear error state
-        sf.error_state("This view could not be rendered", str(err), retry_key="render_retry")
+    except Exception:  # keep the shell alive and show a clear error state
+        logging.exception("Render failed for view %s", page)
+        sf.error_state("This view could not be rendered",
+                       "An unexpected error occurred. Check the server log for details.",
+                       retry_key="render_retry")
     sf.back_to_top()
     footer()
     sf.cookie_banner()

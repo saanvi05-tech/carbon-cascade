@@ -1,0 +1,23 @@
+# Replace example.com and SITE_ROOT before going live.
+# Start Streamlit on 127.0.0.1:8501, then run: DOMAIN=example.com SITE_ROOT=/path/to/carbon-cascade caddy run --config deploy/Caddyfile
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		# Start in report-only mode; tighten after checking the Streamlit console.
+		Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'self'"
+	}
+
+	@seo path /robots.txt /sitemap.xml
+	handle @seo {
+		root * {$SITE_ROOT}/deploy
+		file_server
+	}
+
+	reverse_proxy 127.0.0.1:8501
+}
