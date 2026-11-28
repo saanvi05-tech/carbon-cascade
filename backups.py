@@ -16,6 +16,8 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from security_utils import harden_path
+
 APP_DIR = Path(__file__).resolve().parent
 DB_FILES = ("carbon_cascade.db", "accounts.db")
 TEXT_FILES = ("contact_messages.jsonl", "utm_log.jsonl")
@@ -33,13 +35,6 @@ def backup_dir(source_dir: Path = APP_DIR) -> Path:
     raw = os.environ.get("CARBON_CASCADE_BACKUP_DIR", "").strip()
     path = Path(raw).expanduser() if raw else Path(source_dir) / "backups"
     return path.resolve()
-
-
-def _harden(path: Path) -> None:
-    try:
-        os.chmod(path, 0o700 if path.is_dir() else 0o600)
-    except OSError:
-        pass
 
 
 def _copy_sqlite(src: Path, dst: Path) -> None:
@@ -67,7 +62,7 @@ def _prune(dest: Path, keep: int) -> None:
 def make_backup(source_dir: Path = APP_DIR, destination: Path | None = None) -> dict:
     dest = Path(destination).resolve() if destination else backup_dir(source_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    _harden(dest)
+    harden_path(dest)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     written: list[str] = []
@@ -81,7 +76,7 @@ def make_backup(source_dir: Path = APP_DIR, destination: Path | None = None) -> 
                 _copy_sqlite(src, out)
             else:
                 shutil.copy2(src, out)
-            _harden(out)
+            harden_path(out)
             written.append(out.name)
         except (OSError, sqlite3.Error):
             continue
@@ -91,7 +86,7 @@ def make_backup(source_dir: Path = APP_DIR, destination: Path | None = None) -> 
     state = dest / ".last_backup"
     try:
         state.write_text(str(time.time()), encoding="ascii")
-        _harden(state)
+        harden_path(state)
     except OSError:
         pass
     return {"dir": str(dest), "files": written, "kept": keep}
@@ -103,7 +98,7 @@ def maybe_backup(source_dir: Path = APP_DIR) -> dict:
     interval = _env_int("CARBON_CASCADE_BACKUP_INTERVAL_HOURS", 24, 1, 720) * 3600
     try:
         dest.mkdir(parents=True, exist_ok=True)
-        _harden(dest)
+        harden_path(dest)
     except OSError:
         return {"skipped": "unavailable"}
 

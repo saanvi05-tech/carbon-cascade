@@ -1,11 +1,12 @@
 
 import logging
-import os
 import secrets
 import time
 from pathlib import Path
 
 import requests
+
+from config import get_setting
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -26,7 +27,7 @@ MAX_PROMPT_CHARS = 12_000
 RATE_WINDOW = 60
 RATE_MAX = 30
 
-WORKER_TOKEN = os.getenv("CARBON_WORKER_TOKEN")
+WORKER_TOKEN = get_setting("CARBON_WORKER_TOKEN", use_secrets=False) or None
 
 app = FastAPI(
     title="Carbon Cascade Local Worker",

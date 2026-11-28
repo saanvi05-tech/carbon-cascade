@@ -17,13 +17,11 @@ Nothing here touches the routing database. The only files it can write are
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import html
 import json
 import logging
-import os
 import re
 import time
 from datetime import datetime
@@ -37,6 +35,7 @@ from dotenv import load_dotenv
 
 import accounts
 import backups
+import config
 import data_protection
 
 APP_DIR = Path(__file__).resolve().parent
@@ -52,13 +51,7 @@ SEO_DESCRIPTION = (
 
 
 def _ga4_id() -> str:
-    raw = os.environ.get("CARBON_CASCADE_GA4_ID", "").strip()
-    if not raw:
-        try:
-            raw = str(st.secrets.get("CARBON_CASCADE_GA4_ID", "")).strip()
-        except Exception:
-            raw = ""
-    raw = raw.upper()
+    raw = config.get_setting("CARBON_CASCADE_GA4_ID").upper()
     return raw if re.fullmatch(r"G-[A-Z0-9]{8,14}", raw) else ""
 
 
@@ -77,6 +70,11 @@ def _qp(name: str, default: str = "") -> str:
     if isinstance(value, (list, tuple)):
         value = value[0] if value else default
     return str(value)
+
+
+def _js_literal(value) -> str:
+    """JSON literal that cannot close the surrounding <script> element."""
+    return json.dumps(value).replace("</", "<\\/")
 
 
 def _cookie(name: str):
@@ -127,9 +125,7 @@ def flush_cookies() -> None:
     secure = "; Secure" if _is_https() else ""
     lines = "".join(
         "d.cookie="
-        + json.dumps(
-            f"{n}={v}; path=/; max-age={int(days * 86400)}; SameSite=Strict{secure}"
-        ).replace("</", "<\\/")
+        + _js_literal(f"{n}={v}; path=/; max-age={int(days * 86400)}; SameSite=Strict{secure}")
         + ";"
         for n, v, days in queue
     )
@@ -248,7 +244,7 @@ def analytics_head() -> None:
     """Load GA4 only after consent and only when a valid ID is configured."""
     if not GA4_ID or consent_state() != "accepted":
         return
-    gid = json.dumps(GA4_ID)
+    gid = _js_literal(GA4_ID)
     components.html(
         f"<script async src=\"https://www.googletagmanager.com/gtag/js?id={GA4_ID}\"></script>"
         f"<script>window.dataLayer=window.dataLayer||[];function gtag(){{dataLayer.push(arguments)}}"
@@ -259,7 +255,7 @@ def analytics_head() -> None:
 
 def seo_head() -> None:
     """Add a search-result description without changing the approved UI."""
-    content = json.dumps(SEO_DESCRIPTION)
+    content = _js_literal(SEO_DESCRIPTION)
     components.html(
         "<script>try{const d=window.parent.document;let m=d.querySelector('meta[name=\"description\"]');"
         "if(!m){m=d.createElement('meta');m.name='description';d.head.appendChild(m);}"
@@ -417,12 +413,12 @@ SEARCH_PAGES = [
 
 FAQ = [
     ("What does Carbon Cascade do?",
-     "It sends simple and moderate prompts to a local Qwen 2.5 1.5B model through Ollama and complex prompts to Gemini. "
-     "Weak local answers escalate to Gemini, and a Gemini failure falls back to the local model.", None),
+     "It handles every prompt locally when a worker is available and uses a clearly labeled built-in demo when it is not. "
+     "No paid cloud APIs are called and no credits are spent.", None),
     ("How is GPU energy measured?",
      "NVML power sampling covers the whole GPU during the monitoring window. It includes background activity, so it is "
      "an upper bound on what the model itself used.", None),
-    ("Why does Gemini show N/A for energy?",
+    ("Why do archived cloud rows show N/A for energy?",
      "Cloud energy is neither measured nor estimated here. Missing values always display as N/A, never as zero.", None),
     ("Does the dashboard calculate CO₂e?",
      "No. CO₂e appears exactly as recorded in the database. If nothing was recorded, nothing is shown.", None),
@@ -430,18 +426,18 @@ FAQ = [
      "Open Data source in the top bar, or set an environment variable before launching.",
      "export CARBON_CASCADE_DB=/path/to/your.db\nstreamlit run dashboard.py"),
     ("How do I run a Gemini-only baseline?",
-     "Log baseline runs into routing_logs with the word baseline in routing_reason or measurement_method. "
-     "The benchmark page then compares them against normal routing.", None),
+     "This free site does not create new Gemini runs. Baseline rows already in routing_logs are compared "
+     "on the benchmark page.", None),
     ("Does the dashboard change my data?",
-     "Analytics views open the database read-only. The Playground sends your prompt to the selected model and records "
-     "the completed run in routing_logs through the project's existing logger. The site can also write "
+     "Analytics views open the database read-only. The Playground records completed local or demo runs in "
+     "routing_logs through the project's existing logger. The site can also write "
      "contact_messages.jsonl and, with your consent, utm_log.jsonl.", None),
     ("How do I get access to this site?",
      "Choose Create account with your email and a password. New accounts are viewers and can read "
      "every analytics view. Passwords are stored only as salted PBKDF2 hashes.", None),
     ("Who can use the Playground?",
-     "An admin enables the interactive Playground for an account. Ask the site owner to "
-     "set your role to admin in Manage users. You can change your own password under My account.", None),
+     "Every signed-in account can use the interactive Playground for free. Runs are rate-limited and "
+     "recorded in routing_logs. Admins additionally control the data source and user roles.", None),
 ]
 
 
@@ -604,13 +600,7 @@ _BOOTSTRAPPED = False
 
 
 def _setting(name: str) -> str:
-    value = os.environ.get(name, "")
-    if not value:
-        try:
-            value = str(st.secrets.get(name, ""))
-        except Exception:
-            value = ""
-    return value.strip()
+    return config.get_setting(name)
 
 
 def _password_hash() -> str:
@@ -710,18 +700,20 @@ def _login_key() -> str:
         return "local"
 
 
-def _attempt_count(store: dict, key: str, window: float) -> int:
+def _recent_attempts(store: dict, key: str, window: float) -> list[float]:
     now = time.time()
     recent = [t for t in store.get(key, []) if now - t < window]
     store[key] = recent
-    return len(recent)
+    return recent
+
+
+def _attempt_count(store: dict, key: str, window: float) -> int:
+    return len(_recent_attempts(store, key, window))
 
 
 def _record_attempt(store: dict, key: str, window: float = _LOGIN_WINDOW) -> int:
-    now = time.time()
-    recent = [t for t in store.get(key, []) if now - t < window]
-    recent.append(now)
-    store[key] = recent
+    recent = _recent_attempts(store, key, window)
+    recent.append(time.time())
     while len(store) > 2000:  # bound memory if an attacker rotates source IPs
         store.pop(next(iter(store)), None)
     return len(recent)
@@ -743,11 +735,19 @@ def is_admin() -> bool:
     return bool(user and user.get("role") == "admin")
 
 
+def _set_session(user: dict | None, *, at: float, signed_out: bool,
+                 reset_attempts: bool = True) -> None:
+    state = {
+        "authed": bool(user), "authed_at": at if user else 0,
+        "user": user, "signed_out": signed_out,
+    }
+    if reset_attempts:
+        state.update(login_fails=0, login_lock_until=0)
+    st.session_state.update(state)
+
+
 def _sign_out(quiet: bool = False) -> None:
-    st.session_state.update(
-        authed=False, authed_at=0, user=None, signed_out=True,
-        login_fails=0, login_lock_until=0,
-    )
+    _set_session(None, at=0, signed_out=True)
     queue_cookie(AUTH_COOKIE, "", -1)
     if not quiet:
         st.rerun()
@@ -765,10 +765,7 @@ def _restore_from_cookie() -> dict | None:
 
 
 def _start_session(user: dict) -> None:
-    st.session_state.update(
-        authed=True, authed_at=time.time(), user=user, signed_out=False,
-        login_fails=0, login_lock_until=0,
-    )
+    _set_session(user, at=time.time(), signed_out=False)
     queue_cookie(AUTH_COOKIE, _token(user), _session_hours() / 24)
 
 
@@ -785,7 +782,7 @@ def _render_auth_ui() -> None:
             '<div class="page-head"><div class="page-eyebrow"><b>00</b><i></i><span>account</span></div>'
             '<div class="page-title-row"><h1>Welcome to Carbon Cascade</h1></div>'
             '<p>Sign in to explore the dashboard, or create a free viewer account. '
-            'An admin can enable the interactive Playground.</p></div>',
+            'The interactive Playground is open to every signed-in account and never spends credits.</p></div>',
             unsafe_allow_html=True,
         )
         signin_tab, signup_tab = st.tabs(["Sign in", "Create account"])
@@ -908,9 +905,7 @@ def auth_gate() -> bool:
     if not st.session_state.get("signed_out"):
         restored = _restore_from_cookie()
         if restored:
-            st.session_state.update(
-                authed=True, authed_at=now, user=restored, signed_out=False
-            )
+            _set_session(restored, at=now, signed_out=False, reset_attempts=False)
             return True
 
     _render_auth_ui()
@@ -954,8 +949,8 @@ def manage_accounts_dialog() -> None:
     if not is_admin():
         return
     st.write(
-        "Viewer accounts can read every analytics view. Set a person to **admin** "
-        "to unlock the Playground and data controls."
+        "Viewer accounts can use the Playground and read every analytics view. "
+        "Set a person to **admin** to unlock data controls and user management."
     )
     me = current_user()
     for user in accounts.list_users():
@@ -1098,7 +1093,6 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 .empty-state.is-success .empty-mark { background: var(--moss); color: #fff; border-color: var(--moss); }
 .note.bad::before { content: "Error"; display: inline-block; margin-right: 8px; padding: 0 6px;
   font: 600 9px var(--mono); letter-spacing: .1em; text-transform: uppercase; background: var(--ink); color: #F5F3EA; border-radius: 2px; }
-.note.ok { border-left-color: var(--moss); }
 
 /* 1 search results */
 .search-hits { display: grid; gap: 2px; min-width: 280px; }
