@@ -16,19 +16,17 @@ This file records what is ready locally and what still needs a domain, hosting a
 | Local backups | Enabled automatically; secrets excluded |
 | Google Analytics 4 | Code hook added; disabled until a valid ID is configured |
 
-## Public deployment: Streamlit Cloud + worker
+## Public deployment: demo-only Streamlit Cloud
 
-Streamlit Community Cloud hosts the dashboard only. It cannot keep an Ollama server and a second FastAPI process alive in the same managed container, so this repo deploys as two services from one branch:
+The public site runs on Streamlit Community Cloud at **https://carbon-cascade.streamlit.app/** from the `main` branch, main file `dashboard.py`.
 
-1. **Worker on Render.** Create a new **Web Service** from `saanvi05-tech/carbon-cascade`, branch `carbon-cascade-hybrid`. Render reads `render.yaml`, builds `Dockerfile.worker`, downloads `qwen2.5:1.5b`, and serves the health check at `/health`. Set `CARBON_WORKER_TOKEN` in Render secrets. Generate it with `python -c "import secrets; print(secrets.token_urlsafe(48))"`; keep the printed value out of chat and Git.
-2. **Dashboard on Streamlit Community Cloud.** Sign in with GitHub, choose **New app**, then:
-   - Repository: `saanvi05-tech/carbon-cascade`
-   - Branch: `carbon-cascade-hybrid`
-   - Main file: `dashboard.py`
-3. **Set Streamlit secrets.** Copy `deploy/streamlit-secrets.example.toml` into **App settings → Secrets**. Use the Render service URL for `LOCAL_WORKER_URL`, the same worker token, a strong `CARBON_CASCADE_SECRET`, and a PBKDF2 hash in `CARBON_CASCADE_PASSWORD_HASH`. Leave Gemini empty unless a real key and daily cap are configured there.
-4. **Verify.** Open the Streamlit URL, check the status strip for **Online**, sign up or sign in, run one Local Qwen prompt, and open the run receipt.
+This is intentionally **demo-only**. Streamlit Community Cloud cannot run Ollama and a second FastAPI worker in the same managed container. A hosted worker also requires a paid plan with a persistent disk, so no worker is deployed and no billing details are needed. The status strip honestly shows the worker as **Offline** and Gemini as **Not set**.
 
-Important: the public app starts with its own empty `carbon_cascade.db` and `accounts.db`. No local database, password file, `.env`, or private prompt data is committed or uploaded. Cloud container files are ephemeral, so long-term persistence needs an external database; the local site and its data remain untouched.
+1. **Set Streamlit secrets.** Copy `deploy/streamlit-secrets.example.toml` into **App settings → Secrets**. Keep Gemini empty. Do not set `LOCAL_WORKER_URL` or `CARBON_WORKER_TOKEN` for the public demo.
+2. **Verify.** Open the Streamlit URL, confirm all seven views render, sign up or sign in, and check that Search and Site tools still work. Use the Playground only in its labelled demo/offline state; no local or cloud model is called.
+3. **Local inference stays local.** To run real Local Qwen prompts, use `START_HERE.bat` on a machine with Ollama installed. The public demo never calls your machine.
+
+Important: the public app starts with its own empty, schema-only `carbon_cascade.db` and a fresh `accounts.db`. No local database, password file, `.env`, prompt data, or private measurement is committed or uploaded. Cloud container files are ephemeral, so long-term persistence needs an external database; the local site and its data remain untouched.
 
 ## Still needs your domain or accounts
 
