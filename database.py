@@ -134,6 +134,8 @@ def reserve_gemini_run() -> int:
     return int(row[0]) if row else 0
 
 
+# Initialize the database when this module is imported.
+create_table()
+
 if __name__ == "__main__":
-    create_table()
     print("Carbon Cascade database ready!")
