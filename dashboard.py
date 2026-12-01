@@ -3081,6 +3081,31 @@ def page_models(df: pd.DataFrame) -> None:
             show_chart(style_fig(fig, 320, "Latency distribution"))
     note("Energy and CO₂e for Gemini appear as N/A because cloud energy is neither measured nor estimated here.")
 
+    section("Baseline comparison", "What would have happened if every request had gone to cloud immediately.")
+    n = len(df)
+    grid_default = 386.0
+    grids = pd.to_numeric(df.get("grid_intensity"), errors="coerce")
+    baseline_energy = n * cloud_baseline.CLOUD_MEDIAN_WH
+    baseline_co2e = float((cloud_baseline.CLOUD_MEDIAN_WH / 1000.0 * grids.fillna(grid_default)).sum())
+    actual_energy = float(pd.to_numeric(df.get("energy_wh"), errors="coerce").fillna(0).sum())
+    actual_co2e = float(pd.to_numeric(df.get("co2e_g"), errors="coerce").fillna(0).sum())
+    kpi_row([
+        kpi("Baseline energy", f_sig(baseline_energy, " Wh"), f"{n} requests x {cloud_baseline.CLOUD_MEDIAN_WH:.2f} Wh cloud estimate", "blue"),
+        kpi("Baseline CO2e", f_sig(baseline_co2e, " g"), "Cloud estimate at recorded grid factors", "blue"),
+        kpi("Actual energy", f_sig(actual_energy, " Wh"), "Measured local + recorded cloud", "green"),
+        kpi("Actual CO2e", f_sig(actual_co2e, " g"), "As recorded in routing_logs", "green"),
+    ])
+    if baseline_energy > 0 and actual_energy > 0:
+        delta = baseline_energy - actual_energy
+        pct = delta / baseline_energy * 100
+        note(f"Estimated difference: {delta:.3g} Wh ({pct:.1f}%) less than the all-cloud baseline. "
+             "This is an estimate: the cloud side uses the published Gemini median "
+             f"({cloud_baseline.CLOUD_MEDIAN_WH:.2f} Wh/prompt, range "
+             f"{cloud_baseline.CLOUD_LOW_WH:.2f}\u2013{cloud_baseline.CLOUD_HIGH_WH:.2f}) and recorded grid "
+             "factors; local energy is NVML-measured. Not a controlled benchmark.")
+    else:
+        note("Baseline comparison needs at least one recorded request with energy or a grid factor.")
+
     section("Privacy and cost trade-off")
     show_table(pd.DataFrame([
         {
