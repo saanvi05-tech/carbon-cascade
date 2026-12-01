@@ -957,9 +957,6 @@ def account_section() -> None:
             _users_section()
     _signout_section()
 
-@_dialog("My account")
-@_dialog("Manage users")
-@_dialog("Sign out?")
 def _drawer_section(number: str, title: str) -> None:
     st.html(
         f'<div class="drawer-section"><b>{html.escape(number)}</b>'
