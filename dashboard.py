@@ -1842,7 +1842,7 @@ def render_ab_race_panel(key: str = "playground", df: pd.DataFrame | None = None
                 )
 
 def page_playground(embedded: bool = False, df: pd.DataFrame | None = None) -> None:
-    """Interactive inference workspace; free local routing with archived Gemini info."""
+    """Interactive inference workspace; free local routing with cloud tier reference data."""
     if embedded:
         st.markdown(
             '<div class="section-head" style="padding-top:8px">'
@@ -2345,13 +2345,13 @@ def page_judge(df: pd.DataFrame | None) -> None:
         'is processed, while tracking its performance, energy consumption, and estimated carbon footprint.</p>'
         '</div>'
         f'<div class="judge-flow">'
-        '<div><span class="micro">01 · Problem</span><b>Every prompt goes to the biggest model</b>'
+        '<div><span class="micro">Problem</span><b>Every prompt goes to the biggest model</b>'
         '<p>Latency, API spend and off-device data go up; energy accountability goes down.</p></div>'
-        '<div><span class="micro">02 · Decision</span><b>Classify → local-first → verify</b>'
+        '<div><span class="micro">Decision</span><b>Classify → local-first → verify</b>'
         '<p>Starts local, records complexity and grid intensity, and falls back to the demo responder if local checks fail.</p></div>'
-        f'<div><span class="micro">03 · Evidence</span><b>{known:,} routed · {html.escape(f_pct(local_pct))} local</b>'
+        f'<div><span class="micro">Evidence</span><b>{known:,} routed · {html.escape(f_pct(local_pct))} local</b>'
         f'<p>{measured:,} measured energy rows. Every claim carries its sample size.</p></div>'
-        '<div><span class="micro">04 · Impact</span><b>Measured locally, honest on cloud</b>'
+        '<div><span class="micro">Impact</span><b>Measured locally, honest on cloud</b>'
         '<p>One A/B race shows measured local energy next to a labelled cloud estimate with a range.</p></div>'
         '</div></section>'
     )
