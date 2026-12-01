@@ -3599,11 +3599,18 @@ def main() -> None:
         except Exception:
             _health = {"state": "offline"}
         if _health.get("state") != "online":
-            st.warning(
-                "Local worker is not online: runs fall back to the free demo responder and "
-                "no GPU energy or CO₂e is measured. Start `local_worker.py` on "
-                "`http://127.0.0.1:8000` to restore real inference."
-            )
+            if _health.get("state") == "unconfigured":
+                st.info(
+                    "Running in demo mode: no local worker is connected, so Playground runs "
+                    "use the free demo responder and no GPU energy or CO\u2082e is measured. "
+                    "To measure real inference, run `local_worker.py` on your own machine."
+                )
+            else:
+                st.warning(
+                    "Local worker is not online: runs fall back to the free demo responder and "
+                    "no GPU energy or CO\u2082e is measured. Start `local_worker.py` on "
+                    "`http://127.0.0.1:8000` to restore real inference."
+                )
     try:
         render_page(page, df)
     except Exception as exc:  # keep the shell alive and show a clear error state
