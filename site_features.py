@@ -17,6 +17,7 @@ Nothing here touches the routing database. The only files it can write are
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import html
@@ -30,7 +31,6 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import plotly.graph_objects as go
 import streamlit as st
-import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
 import accounts
@@ -43,24 +43,22 @@ load_dotenv(APP_DIR / ".env")
 CONTACT_FILE = APP_DIR / "contact_messages.jsonl"
 UTM_FILE = APP_DIR / "utm_log.jsonl"
 CONSENT_COOKIE, AUTH_COOKIE, THEME_COOKIE = "cc_consent", "cc_auth", "cc_theme"
+JUDGE_PARAM, JUDGE_GUEST_KEY = "judge", "judge_guest"
 UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content")
 SEO_DESCRIPTION = (
-    "Carbon Cascade is a local-first, carbon-aware AI routing dashboard with "
-    "read-only analytics for latency, energy use, model quality and routing decisions."
+    "Carbon Cascade is a local-first AI routing dashboard with measured GPU energy, "
+    "recorded CO₂e and read-only analytics for latency, quality and routing decisions."
 )
-
 
 def _ga4_id() -> str:
     raw = config.get_setting("CARBON_CASCADE_GA4_ID").upper()
     return raw if re.fullmatch(r"G-[A-Z0-9]{8,14}", raw) else ""
-
 
 GA4_ID = _ga4_id()
 
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
-
 
 def _qp(name: str, default: str = "") -> str:
     try:
@@ -71,11 +69,9 @@ def _qp(name: str, default: str = "") -> str:
         value = value[0] if value else default
     return str(value)
 
-
 def _js_literal(value) -> str:
     """JSON literal that cannot close the surrounding <script> element."""
     return json.dumps(value).replace("</", "<\\/")
-
 
 def _cookie(name: str):
     try:
@@ -83,11 +79,9 @@ def _cookie(name: str):
     except Exception:
         return None
 
-
 def _append_jsonl(path: Path, row: dict) -> bool:
     """User submissions are encrypted at rest; never fall back to plaintext."""
     return data_protection.append_protected(path, row)
-
 
 def _dialog(title: str):
     """st.dialog where available; plain inline rendering on very old Streamlit."""
@@ -95,7 +89,6 @@ def _dialog(title: str):
     if deco is None:
         return lambda fn: fn
     return deco(title)
-
 
 def _drawer(title: str):
     """Right-side st.dialog where available; plain inline on very old Streamlit."""
@@ -107,11 +100,9 @@ def _drawer(title: str):
     except TypeError:
         return deco(title)
 
-
 # --------------------------------------------------------------------------- #
 # Cookies, consent, theme (features 2, 6)
 # --------------------------------------------------------------------------- #
-
 
 def _is_https() -> bool:
     """Best-effort HTTPS detection for cookie flags behind a proxy."""
@@ -123,11 +114,9 @@ def _is_https() -> bool:
     except Exception:
         return False
 
-
 def queue_cookie(name: str, value: str, days: float) -> None:
     """Python cannot set cookies; queue them and let a tiny script do it on the next run."""
     st.session_state.setdefault("_cookie_queue", []).append((name, value, days))
-
 
 def flush_cookies() -> None:
     queue = st.session_state.pop("_cookie_queue", [])
@@ -140,19 +129,16 @@ def flush_cookies() -> None:
         + ";"
         for n, v, days in queue
     )
-    components.html("<script>try{const d=window.parent.document;" + lines + "}catch(e){}</script>", height=0)
-
+    st.iframe("<script>try{const d=window.parent.document;" + lines + "}catch(e){}</script>", height=1)
 
 def consent_state():
     value = st.session_state.get("consent") or _cookie(CONSENT_COOKIE)
     return value if value in ("accepted", "declined") else None
 
-
 def _set_consent(value: str) -> None:
     st.session_state["consent"] = value
     queue_cookie(CONSENT_COOKIE, value, 180)
     st.rerun()
-
 
 def cookie_banner() -> None:
     if consent_state() is not None:
@@ -170,7 +156,6 @@ def cookie_banner() -> None:
         if c2.button("Decline", key="ck_decline"):
             _set_consent("declined")
 
-
 def get_theme() -> str:
     param = _qp("theme")
     if param in ("dark", "light"):
@@ -178,7 +163,6 @@ def get_theme() -> str:
     if consent_state() == "accepted" and _cookie(THEME_COOKIE) in ("dark", "light"):
         return _cookie(THEME_COOKIE)
     return "light"
-
 
 def theme_button(*, key: str = "theme_btn", reopen_tools: bool = False) -> None:
     dark = get_theme() == "dark"
@@ -195,13 +179,11 @@ def theme_button(*, key: str = "theme_btn", reopen_tools: bool = False) -> None:
             st.session_state["_reopen_site_tools"] = True
         st.rerun()
 
-
 # --------------------------------------------------------------------------- #
 # UTM tracking (feature 18)
 # --------------------------------------------------------------------------- #
 
 _UTM_CLEAN = re.compile(r"[^A-Za-z0-9._~\- ]")
-
 
 def capture_utm() -> None:
     found = {k: _UTM_CLEAN.sub("", _qp(k))[:100] for k in UTM_KEYS if _qp(k)}
@@ -216,7 +198,6 @@ def capture_utm() -> None:
         })
         st.session_state["utm_logged"] = True
 
-
 def carry_params(base: dict) -> dict:
     """Parameters every internal link must keep, because links reload the page."""
     out = dict(base)
@@ -224,7 +205,6 @@ def carry_params(base: dict) -> dict:
         out["theme"] = _qp("theme")
     out.update(st.session_state.get("utm", {}))
     return out
-
 
 def utm_url(url: str, content: str = "link", attr: bool = False) -> str:
     parts = urlparse(url)
@@ -236,11 +216,9 @@ def utm_url(url: str, content: str = "link", attr: bool = False) -> str:
     out = urlunparse(parts._replace(query=urlencode(query)))
     return html.escape(out) if attr else out
 
-
 # --------------------------------------------------------------------------- #
 # Start-up, skip link, anchors (features 4, 17, 15)
 # --------------------------------------------------------------------------- #
-
 
 def init() -> None:
     data_protection.migrate_plaintext(CONTACT_FILE)
@@ -252,41 +230,36 @@ def init() -> None:
     flush_cookies()
     capture_utm()
 
-
 def analytics_head() -> None:
     """Load GA4 only after consent and only when a valid ID is configured."""
     if not GA4_ID or consent_state() != "accepted":
         return
     gid = _js_literal(GA4_ID)
-    components.html(
+    st.iframe(
         f"<script async src=\"https://www.googletagmanager.com/gtag/js?id={GA4_ID}\"></script>"
         f"<script>window.dataLayer=window.dataLayer||[];function gtag(){{dataLayer.push(arguments)}}"
         f"gtag('js',new Date());gtag('config',{gid},{{anonymize_ip:true}});</script>",
-        height=0,
+        height=1,
     )
-
 
 def seo_head() -> None:
     """Add a search-result description without changing the approved UI."""
     content = _js_literal(SEO_DESCRIPTION)
-    components.html(
+    st.iframe(
         "<script>try{const d=window.parent.document;let m=d.querySelector('meta[name=\"description\"]');"
         "if(!m){m=d.createElement('meta');m.name='description';d.head.appendChild(m);}"
         f"m.content={content};}}catch(e){{}}</script>",
-        height=0,
+        height=1,
     )
-
 
 def updated_date() -> datetime:
     files = [APP_DIR / "dashboard.py", Path(__file__)]
     stamps = [f.stat().st_mtime for f in files if f.exists()]
     return datetime.fromtimestamp(max(stamps)) if stamps else datetime.now()
 
-
 def updated_html() -> str:
     d = updated_date()
     return f'<time datetime="{d:%Y-%m-%d}">{d:%d %b %Y}</time>'
-
 
 def mark_loaded() -> None:
     token = st.session_state.get("refresh_token", 0)
@@ -294,11 +267,9 @@ def mark_loaded() -> None:
         st.session_state["_seen_token"] = token
         st.session_state["refreshed_at"] = datetime.now()
 
-
 def refreshed_label() -> str:
     stamp = st.session_state.get("refreshed_at")
     return stamp.strftime("%H:%M:%S") if stamp else "N/A"
-
 
 def skip_link() -> None:
     st.html(
@@ -308,19 +279,15 @@ def skip_link() -> None:
         f'&middot; site updated {updated_date():%d %b %Y}</div>'
     )
 
-
 def main_anchor() -> None:
     st.html('<div id="main-content" tabindex="-1"></div>')
 
-
 def back_to_top() -> None:
-    st.html('<a class="to-top" href="#cc-top" aria-label="Back to top" title="Back to top">&uarr;</a>')
-
+    st.html('<a class="to-top" href="#cc-top" aria-label="Back to top" title="Back to top"><span aria-hidden="true">&uarr;</span></a>')
 
 # --------------------------------------------------------------------------- #
 # Error and success states (features 19, 20)
 # --------------------------------------------------------------------------- #
-
 
 def _state(kind: str, mark: str, title: str, detail: str) -> None:
     role = "alert" if kind == "is-error" else "status"
@@ -329,66 +296,34 @@ def _state(kind: str, mark: str, title: str, detail: str) -> None:
         f'<div class="empty-copy"><b>{html.escape(title)}</b><p>{html.escape(detail)}</p></div></div>'
     )
 
-
 def error_state(title: str, detail: str, retry_key: str | None = None) -> None:
     _state("is-error", "!", title, detail)
     if retry_key and st.button("Try again", key=retry_key, icon=":material/refresh:"):
         st.rerun()
 
-
 def success_state(title: str, detail: str) -> None:
     _state("is-success", "&check;", title, detail)
-
 
 # --------------------------------------------------------------------------- #
 # Progress bars (feature 8)
 # --------------------------------------------------------------------------- #
 
-
-def coverage_bars(df) -> None:
-    n = len(df)
-    fields = [
-        ("Energy measured", int(df["energy_wh"].notna().sum())),
-        ("CO₂e recorded", int(df["co2e_g"].notna().sum())),
-        ("Latency recorded", int(df["latency_ms"].notna().sum())),
-        ("Quality evaluated", int(df["quality_n"].isin(["Pass", "Fail"]).sum())),
-        ("Timestamps readable", int(df["ts"].notna().sum())),
-    ]
-    rows = []
-    for label, count in fields:
-        pct = count / n * 100 if n else None
-        value = "N/A" if pct is None else f"{pct:.0f}%"
-        rows.append(
-            f'<div class="share-row"><span>{label}</span>'
-            f'<div class="share-bar" role="progressbar" aria-label="{label}" aria-valuemin="0" '
-            f'aria-valuemax="100" aria-valuenow="{0 if pct is None else round(pct)}">'
-            f'<i class="local" style="width:{0 if pct is None else pct:.1f}%"></i></div><b>{value}</b></div>'
-        )
-    st.markdown(
-        '<div class="sec"><h2>Measurement coverage</h2>'
-        '<p>Share of logged requests that carry a recorded value for each field.</p></div>'
-        '<div class="share-panel cov-panel">' + "".join(rows) + "</div>",
-        unsafe_allow_html=True,
-    )
-
-
 # --------------------------------------------------------------------------- #
 # Copy buttons (feature 11)
 # --------------------------------------------------------------------------- #
-
 
 def copy_button(text: str, label: str = "Copy", mode: str = "text") -> None:
     """mode='link' copies the address of the current page instead of `text`."""
     if mode == "text" and not text:
         return
     dark = get_theme() == "dark"
-    bg, fg, line = ("#1E5143", "#F2F5F3", "#2A5A4D") if dark else ("#FFFFFF", "#17342C", "#D5DDD8")
+    bg, fg, line = ("#121D18", "#E9EFE7", "#243129") if dark else ("#FFFEFA", "#16241D", "#E1DDD0")
     payload = "window.parent.location.href" if mode == "link" else json.dumps(text).replace("</", "<\\/")
-    components.html(
-        f"""<style>body{{margin:0}}button{{font:600 12px 'Fira Sans',system-ui,sans-serif;min-height:38px;
-padding:0 12px;border:1px solid {line};border-radius:2px;background:{bg};color:{fg};cursor:pointer;
-transition:border-color .14s,transform .12s}}button:hover{{border-color:#123A31}}button:active{{transform:scale(.985)}}
-button:focus-visible{{outline:2px solid #46A8E8;outline-offset:2px}}</style>
+    st.iframe(
+        f"""<style>body{{margin:0}}button{{font:600 12px 'Instrument Sans',system-ui,sans-serif;min-height:36px;
+padding:0 14px;border:1px solid {line};border-radius:999px;background:{bg};color:{fg};cursor:pointer;
+transition:border-color .14s,transform .12s}}button:hover{{border-color:#1C5C43}}button:active{{transform:scale(.985)}}
+button:focus-visible{{outline:2px solid #1B6B4A;outline-offset:2px}}</style>
 <button id="b" type="button">{html.escape(label)}</button><span id="s" role="status" aria-live="polite" style="position:absolute;left:-9999px"></span>
 <script>
 const b=document.getElementById('b'),s=document.getElementById('s'),L={json.dumps(label)};
@@ -402,12 +337,13 @@ setTimeout(()=>{{b.textContent=L;s.textContent=''}},1800)}};
         height=44,
     )
 
-
 # --------------------------------------------------------------------------- #
 # Site search (feature 1)
 # --------------------------------------------------------------------------- #
 
 SEARCH_PAGES = [
+    ("Judge mode", "judge-mode", "One-screen proof: problem, decision, live A/B race and evidence",
+     "judge demo proof start here one screen ab race compare live"),
     ("Command center", "command-center", "Totals, local versus cloud split, latency and measurement coverage",
      "overview kpi total requests local cloud latency coverage progress"),
     ("Routing intelligence", "routing-intelligence", "Complexity classification, routing, escalations and fallbacks",
@@ -418,10 +354,8 @@ SEARCH_PAGES = [
      "qwen gemini latency failure rate quality compare model"),
     ("Live inference logs", "live-inference-logs", "Filterable request table with CSV export",
      "logs requests table filter export csv errors download"),
-    ("Benchmark analysis", "benchmark-analysis", "Gemini-only baseline versus Carbon Cascade routing",
-     "benchmark baseline experiment export savings"),
-    ("System architecture", "system-architecture", "Layers, design principles, FAQ and database column health",
-     "architecture layers faq help data health columns"),
+    ("System architecture", "system-architecture", "Layers, design principles and data flow",
+     "architecture layers router local cloud database design principles"),
 ]
 
 FAQ = [
@@ -439,12 +373,8 @@ FAQ = [
      "No. The dashboard only shows what is recorded. The local worker can record CO₂e from measured GPU energy "
      "when a grid intensity (gCO₂e/kWh) is configured; otherwise it stays N/A.", None),
     ("How do I point the dashboard at my database?",
-     "Open Data source in the top bar, or set an environment variable before launching.",
+     "Open data source settings in the top bar, or set an environment variable before launching.",
      "export CARBON_CASCADE_DB=/path/to/your.db\nstreamlit run dashboard.py"),
-    ("How do I run a Gemini-only baseline?",
-     "Cloud Gemini runs are manual and opt-in, not automatic. To prepare a baseline, select Cloud Gemini after "
-     "configuring it, or log runs into routing_logs with the word baseline (or gemini_only) in routing_reason "
-     "or measurement_method. The benchmark page then compares them against normal routing.", None),
     ("Does the dashboard change my data?",
      "Analytics views open the database read-only. The Playground records completed local or demo runs in "
      "routing_logs through the project's existing logger. The site can also write "
@@ -460,13 +390,11 @@ FAQ = [
      "reserved before each cloud call, and cache hits never spend credits or consume that cap.", None),
 ]
 
-
 def _entries() -> list[dict]:
     out = [{"title": t, "slug": s, "desc": d, "kw": k, "kind": "Page"} for t, s, d, k in SEARCH_PAGES]
     out += [{"title": q, "slug": "system-architecture", "desc": a[:110] + ("…" if len(a) > 110 else ""),
              "kw": a, "kind": "FAQ"} for q, a, _ in FAQ]
     return out
-
 
 def search(query: str) -> list[dict]:
     query = query[:200]
@@ -483,9 +411,8 @@ def search(query: str) -> list[dict]:
     scored.sort(key=lambda x: -x[0])
     return [e for _, e in scored][:6]
 
-
 def search_popover(carry: dict) -> None:
-    with st.popover("Search", icon=":material/search:", key="search_popover"):
+    with st.popover("Search", icon=":material/search:", key="search_popover", help="Search views"):
         query = st.text_input("Search this site", key="site_q", placeholder="energy, fallback, export")
         if not query.strip():
             st.caption("Type a word to find a view or an answer.")
@@ -505,21 +432,9 @@ def search_popover(carry: dict) -> None:
             )
         st.html('<div class="search-hits">' + "".join(links) + "</div>")
 
-
 # --------------------------------------------------------------------------- #
 # FAQ (feature 12)
 # --------------------------------------------------------------------------- #
-
-
-def faq_section() -> None:
-    st.markdown('<div class="sec"><h2>Frequently asked questions</h2>'
-                '<p>Short answers about measurement, data and setup.</p></div>', unsafe_allow_html=True)
-    for question, answer, code in FAQ:
-        with st.expander(question):
-            st.write(answer)
-            if code:
-                st.code(code, language="bash")
-
 
 # --------------------------------------------------------------------------- #
 # Contact, confirm modals, success and error states (features 3, 14, 19, 20)
@@ -528,7 +443,6 @@ def faq_section() -> None:
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 TOPICS = ["General question", "Bug report", "Collaboration", "Judging or press"]
-
 
 def validate_contact(name: str, email: str, message: str) -> list[str]:
     errors = []
@@ -547,7 +461,6 @@ def validate_contact(name: str, email: str, message: str) -> list[str]:
         errors.append("Keep the message under 1,000 characters.")
     return errors
 
-
 def _save_contact(payload: dict) -> None:
     """Write an encrypted contact row and report the result inside the drawer."""
     row = {"ts": datetime.now().isoformat(timespec="seconds"), **payload,
@@ -562,7 +475,6 @@ def _save_contact(payload: dict) -> None:
         st.session_state["contact_error"] = True
         error_state("Message not saved", "The app could not write to its folder. Try again or use the repository issues page.")
         st.toast("Could not save your message.", icon=":material/error:")
-
 
 def _contact_form() -> None:
     """Inline contact form rendered inside the Site tools drawer."""
@@ -585,7 +497,6 @@ def _contact_form() -> None:
         st.session_state["contact_pending"] = payload
         _contact_review(payload)
 
-
 def _contact_review(payload: dict) -> None:
     """Confirmation step rendered inside the drawer, without a nested dialog."""
     st.markdown("**Check the details before sending.**")
@@ -600,13 +511,11 @@ def _contact_review(payload: dict) -> None:
         st.session_state.pop("contact_pending", None)
         _contact_form()
 
-
 def _contact_success() -> None:
     success_state("Message sent", f"Saved to {CONTACT_FILE.name}. We will reply by email.")
     if st.button("Send another", key="contact_again"):
         st.session_state["contact_sent"] = False
         _contact_form()
-
 
 def contact_section() -> None:
     """Inline contact flow for the Site tools drawer."""
@@ -625,12 +534,6 @@ def contact_section() -> None:
         return
     _contact_form()
 
-
-def contact_popover() -> None:
-    """Compatibility alias for callers that still expect the old popover name."""
-    contact_section()
-
-
 # --------------------------------------------------------------------------- #
 # Accounts, sessions, sign-in and sign-up (feature 9)
 # --------------------------------------------------------------------------- #
@@ -647,18 +550,14 @@ _LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 _SIGNUP_ATTEMPTS: dict[str, list[float]] = {}
 _BOOTSTRAPPED = False
 
-
 def _setting(name: str) -> str:
     return config.get_setting(name)
-
 
 def _password_hash() -> str:
     return _setting("CARBON_CASCADE_PASSWORD_HASH")
 
-
 def _password() -> str:
     return _setting("CARBON_CASCADE_PASSWORD")
-
 
 def _auth_configured() -> bool:
     """True when at least one way to sign in exists."""
@@ -669,7 +568,6 @@ def _auth_configured() -> bool:
     except Exception:
         return False
 
-
 def _require_auth() -> bool:
     """Authentication is on when configured, and can be forced with an env flag."""
     raw = _setting("CARBON_CASCADE_REQUIRE_AUTH").lower()
@@ -679,7 +577,6 @@ def _require_auth() -> bool:
         return False
     return _auth_configured()
 
-
 def _session_hours() -> float:
     try:
         value = float(_setting("CARBON_CASCADE_SESSION_HOURS") or 8)
@@ -687,14 +584,11 @@ def _session_hours() -> float:
         return 8.0
     return min(max(value, 0.25), 24.0)
 
-
 def _secret() -> str:
     return _setting("CARBON_CASCADE_SECRET") or _password_hash() or _password()
 
-
 def _sign(secret: str, payload: str) -> str:
     return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-
 
 def _token(user: dict | None = None) -> str:
     """Signed per-user token; includes a password version so old sessions die."""
@@ -710,7 +604,6 @@ def _token(user: dict | None = None) -> str:
         f"{expires}:{version}"
     )
     return f"{payload}:{_sign(secret, payload)}"
-
 
 def _token_identity(token: str | None) -> tuple[int, str] | None:
     """Return (user id, role) from a valid, unexpired, current token."""
@@ -737,17 +630,11 @@ def _token_identity(token: str | None) -> tuple[int, str] | None:
     except (ValueError, TypeError):
         return None
 
-
-def _valid_token(token: str | None) -> bool:
-    return _token_identity(token) is not None
-
-
 def _login_key() -> str:
     try:
         return str(st.context.ip_address or "local")
     except Exception:
         return "local"
-
 
 def _recent_attempts(store: dict, key: str, window: float) -> list[float]:
     now = time.time()
@@ -755,10 +642,8 @@ def _recent_attempts(store: dict, key: str, window: float) -> list[float]:
     store[key] = recent
     return recent
 
-
 def _attempt_count(store: dict, key: str, window: float) -> int:
     return len(_recent_attempts(store, key, window))
-
 
 def _record_attempt(store: dict, key: str, window: float = _LOGIN_WINDOW) -> int:
     recent = _recent_attempts(store, key, window)
@@ -767,10 +652,8 @@ def _record_attempt(store: dict, key: str, window: float = _LOGIN_WINDOW) -> int
         store.pop(next(iter(store)), None)
     return len(recent)
 
-
 def _clear_attempts(store: dict, key: str) -> None:
     store.pop(key, None)
-
 
 def current_user() -> dict | None:
     if not st.session_state.get("authed"):
@@ -778,29 +661,26 @@ def current_user() -> dict | None:
     user = st.session_state.get("user")
     return user if isinstance(user, dict) and user.get("id") else None
 
-
 def is_admin() -> bool:
     user = current_user()
     return bool(user and user.get("role") == "admin")
-
 
 def _set_session(user: dict | None, *, at: float, signed_out: bool,
                  reset_attempts: bool = True) -> None:
     state = {
         "authed": bool(user), "authed_at": at if user else 0,
         "user": user, "signed_out": signed_out,
+        JUDGE_GUEST_KEY: bool(user and user.get("guest")),
     }
     if reset_attempts:
         state.update(login_fails=0, login_lock_until=0)
     st.session_state.update(state)
-
 
 def _sign_out(quiet: bool = False) -> None:
     _set_session(None, at=0, signed_out=True)
     queue_cookie(AUTH_COOKIE, "", -1)
     if not quiet:
         st.rerun()
-
 
 def _restore_from_cookie() -> dict | None:
     identity = _token_identity(_cookie(AUTH_COOKIE))
@@ -812,11 +692,9 @@ def _restore_from_cookie() -> dict | None:
         return None
     return user
 
-
 def _start_session(user: dict) -> None:
     _set_session(user, at=time.time(), signed_out=False)
     queue_cookie(AUTH_COOKIE, _token(user), _session_hours() / 24)
-
 
 def _render_auth_ui() -> None:
     key = _login_key()
@@ -850,7 +728,7 @@ def _render_auth_ui() -> None:
                         autocomplete="current-password",
                     )
                     go = st.form_submit_button(
-                        "Sign in", type="primary", use_container_width=True
+                        "Sign in", type="primary", width="stretch"
                     )
                 if go:
                     user = accounts.authenticate(email, entered)
@@ -896,7 +774,7 @@ def _render_auth_ui() -> None:
                         autocomplete="new-password",
                     )
                     create = st.form_submit_button(
-                        "Create my account", type="primary", use_container_width=True
+                        "Create my account", type="primary", width="stretch"
                     )
                 if create:
                     _record_attempt(_SIGNUP_ATTEMPTS, key, _SIGNUP_WINDOW)
@@ -916,6 +794,30 @@ def _render_auth_ui() -> None:
                             st.toast("Account created. Welcome!", icon=":material/check_circle:")
                             st.rerun()
 
+def is_judge_guest() -> bool:
+    """True for a preissued judge link, which is always a viewer, never an admin."""
+    return bool(st.session_state.get(JUDGE_GUEST_KEY) and st.session_state.get("authed"))
+
+def _consume_judge_link() -> bool:
+    """Enter a viewer-only judge session from ?judge=<token>, then strip the token."""
+    token = _qp(JUDGE_PARAM).strip()
+    if not token:
+        return False
+    expected = _setting("CARBON_CASCADE_JUDGE_TOKEN").strip()
+    if not expected or not hmac.compare_digest(token.encode("utf-8", "replace"), expected.encode("utf-8", "replace")):
+        return False
+    _set_session({
+        "id": -1,
+        "role": "viewer",
+        "email": "judge@carbon-cascade.local",
+        "name": "Judge preview",
+        "active": True,
+        "guest": True,
+    }, at=time.time(), signed_out=False)
+    with contextlib.suppress(Exception):
+        del st.query_params[JUDGE_PARAM]
+    st.query_params["view"] = "judge-mode"
+    return True
 
 def auth_gate() -> bool:
     """True when the dashboard may be shown. Fails closed when auth is required."""
@@ -937,6 +839,16 @@ def auth_gate() -> bool:
 
     now = time.time()
     authed_at = float(st.session_state.get("authed_at", 0) or 0)
+
+    if not st.session_state.get("authed") and _consume_judge_link():
+        return True
+
+    if is_judge_guest():
+        if not authed_at or now - authed_at > _session_hours() * 3600:
+            _sign_out(quiet=True)
+        else:
+            return True
+
     if st.session_state.get("authed"):
         if not authed_at or now - authed_at > _session_hours() * 3600:
             _sign_out(quiet=True)
@@ -959,7 +871,6 @@ def auth_gate() -> bool:
 
     _render_auth_ui()
     return False
-
 
 def _password_section(user: dict) -> None:
     with st.form("change_password_form", border=False):
@@ -984,7 +895,6 @@ def _password_section(user: dict) -> None:
                 st.rerun()
             else:
                 error_state("Password not changed", "Your current password did not match.")
-
 
 def _users_section() -> None:
     st.write(
@@ -1011,14 +921,12 @@ def _users_section() -> None:
                 st.session_state["_reopen_site_tools"] = True
                 st.rerun()
 
-
 def _signout_button(key: str, *, primary: bool = False, container=None) -> bool:
     target = container or st
     return target.button(
         "Sign out", icon=":material/logout:", key=key, width="content",
         type="primary" if primary else "secondary",
     )
-
 
 def _signout_section() -> None:
     confirm = st.session_state.pop("site_signout_confirm", False)
@@ -1036,7 +944,6 @@ def _signout_section() -> None:
         st.session_state.pop("site_signout_confirm", None)
         _signout_button("signout_again")
 
-
 def account_section() -> None:
     """Inline account controls for the Site tools drawer."""
     user = current_user()
@@ -1050,36 +957,14 @@ def account_section() -> None:
             _users_section()
     _signout_section()
 
-
 @_dialog("My account")
-def account_dialog() -> None:
-    """Compatibility alias; the drawer renders this content inline."""
-    user = current_user()
-    if user:
-        with st.expander("My account", expanded=True):
-            _password_section(user)
-
-
 @_dialog("Manage users")
-def manage_accounts_dialog() -> None:
-    """Compatibility alias; the drawer renders this content inline."""
-    if is_admin():
-        with st.expander("Manage users", expanded=True):
-            _users_section()
-
-
 @_dialog("Sign out?")
-def confirm_signout() -> None:
-    """Compatibility alias; the drawer renders this content inline."""
-    _signout_section()
-
-
 def _drawer_section(number: str, title: str) -> None:
     st.html(
         f'<div class="drawer-section"><b>{html.escape(number)}</b>'
         f'<span>{html.escape(title)}</span></div>'
     )
-
 
 @_drawer("Site tools")
 def site_tools_dialog(carry: dict, repo_url: str) -> None:
@@ -1101,7 +986,6 @@ def site_tools_dialog(carry: dict, repo_url: str) -> None:
     st.link_button("Repository", utm_url(repo_url, "site_tools_drawer"), width="content")
     st.caption("Search lives in the navigation bar.")
 
-
 def site_tools(carry: dict, repo_url: str) -> None:
     """Header trigger for the Site tools drawer."""
     if st.session_state.pop("password_updated", False):
@@ -1109,11 +993,8 @@ def site_tools(carry: dict, repo_url: str) -> None:
     opened = st.button(
         "Site tools", icon=":material/tune:", key="site_tools_btn", width="content"
     )
-    if opened:
+    if opened or st.session_state.pop("_reopen_site_tools", False):
         site_tools_dialog(carry, repo_url)
-    elif st.session_state.pop("_reopen_site_tools", False):
-        site_tools_dialog(carry, repo_url)
-
 
 # --------------------------------------------------------------------------- #
 # Dark charts (feature 2)
@@ -1131,7 +1012,6 @@ _DARK_MAP = {
     "#829B87": "#E8F1EC", "#E8E1F2": "#F5BE62",
 }
 
-
 def dark_charts(style_fn):
     """Wrap the dashboard's style_fig so every chart follows the theme."""
     def wrapper(fig, *args, **kwargs):
@@ -1146,7 +1026,6 @@ def dark_charts(style_fn):
     wrapper.__name__ = getattr(style_fn, "__name__", "style_fig")
     return wrapper
 
-
 # --------------------------------------------------------------------------- #
 # CSS (features 2, 4, 6, 7, 8, 10, 13, 16, 17, 19, 20)
 # --------------------------------------------------------------------------- #
@@ -1155,8 +1034,8 @@ FEATURE_CSS = """
 <style>
 /* 17 skip link */
 .skip-link { position: absolute; left: -9999px; top: 8px; z-index: 500; padding: 10px 14px;
-  background: var(--ink); color: var(--canvas); font: 600 12px var(--mono); border-radius: 2px; text-decoration: none; }
-.skip-link:focus { left: 12px; outline: 2px solid var(--sky); outline-offset: 2px; }
+  background: var(--ink); color: var(--paper) !important; font: 600 12px var(--mono); border-radius: 2px; text-decoration: none; }
+.skip-link:focus, .skip-link:focus-visible { left: 12px; color: var(--paper) !important; outline: 2px solid var(--lime); outline-offset: 2px; }
 #main-content:focus { outline: none; }
 
 /* 4 loading: slim animated bar while the script runs, plus a calmer spinner */
@@ -1184,13 +1063,13 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 .foot-brand:hover .foot-mark { border-color: var(--moss); }
 
 /* 13 back to top */
-.to-top { position: fixed; right: 20px; bottom: 20px; z-index: 150; width: 42px; height: 42px;
+.to-top { position: fixed; right: 20px; bottom: 20px; z-index: 150; width: 44px; height: 44px;
   display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 2px;
-  background: var(--ink); color: var(--canvas); font: 600 18px var(--mono); text-decoration: none;
+  background: var(--ink); color: var(--paper) !important; font: 600 18px var(--mono); text-decoration: none;
   box-shadow: 0 4px 14px rgba(18, 58, 49, .18);
   transition: background-color 160ms var(--ease), transform 160ms var(--ease); }
-.to-top:hover { background: var(--secondary); transform: translateY(-2px); }
-.to-top:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
+.to-top:hover { background: var(--forest-2); color: var(--paper) !important; transform: translateY(-2px); }
+.to-top:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
 
 /* 6 cookie banner */
 .st-key-cookie_banner { position: fixed; left: 16px; bottom: 16px; z-index: 200; width: min(460px, calc(100vw - 32px));
@@ -1273,21 +1152,28 @@ iframe[height="0"] { position: absolute; width: 0; height: 0; border: 0; }
 DARK_CSS = """
 <style>
 :root {
-  --forest: #1E5143; --forest-deep: #143B31; --terra: #E58A63; --sky: #46A8E8; --amber: #F5BE62;
-  --forest-wash: #1B4A3F; --sky-wash: #123F55; --terra-wash: #4A2A20; --amber-wash: #4A3515;
-  --canvas: #0D211C; --surface: #123A31; --sage: #1B4A3F; --mist: #BFE7FA; --lavender: #4A3515;
-  --line: #2A5A4D; --text: #F2F5F3; --secondary: #A8C2B6; --moss: #46A8E8; --ink: #1E5143;
-  --hairline: rgba(242, 245, 243, .14); --wash: rgba(242, 245, 243, .04); --bad: #F2F5F3;
+  --paper: #0A120F; --paper-2: #0E1713; --canvas: #0A120F;
+  --surface: #101A16; --card: #121D18;
+  --ink: #E9EFE7; --ink-2: #C3CFC7; --text: #E9EFE7;
+  --secondary: #93A29A; --muted: #93A29A; --caption: #93A29A;
+  --forest: #A8E9C5; --forest-deep: #0C271E; --forest-2: #C7F2D9;
+  --line: #243129; --line-2: #324138; --track: #1B2822;
+  --lime: #C9F26B; --lime-wash: rgba(201, 242, 107, .12); --emphasis: #8FE0B4;
+  --data-local: #6FD3A2; --data-cloud: #7FA6D9; --data-other: #3A4A41;
+  --sky: #7FA6D9; --sky-wash: #12232E; --terra: #E58A63; --terra-wash: #3A2119;
+  --amber: #E8B45E; --amber-wash: #3A2C12; --forest-wash: #16241D;
+  --sage: #18251E; --mist: #243129; --lavender: #1C2A34;
+  --moss: #6FD3A2; --local: #6FD3A2; --bad: #E58A63;
+  --wash: rgba(233, 239, 231, .04); --white: #FFFFFF;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 18px 40px -26px rgba(0, 0, 0, .8);
   color-scheme: dark;
 }
 .stApp, .stApp [data-testid="stMarkdownContainer"], .stApp [data-testid="stWidgetLabel"] p,
 .stApp label, .stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stExpander"] summary,
 .stApp [data-testid="stExpander"] p, .stApp [data-testid="stToast"] { color: var(--text); }
-.kpi, .kpi-value, .dark-panel, .dark-value, .split-row b, .nav-cta, .brand-mark-frame, .menu-toggle,
-.skip-link, .to-top { color: var(--canvas); }
-.empty-state.is-error .empty-mark { color: #FFFFFF; }
-.kpi:first-child { background: #143B31; }
-.page-eyebrow b, .sec::before, .foot-links a:hover { color: var(--mist); }
+.stApp { background: var(--canvas); }
+[data-testid="stAppViewContainer"], [data-testid="stMain"], [data-testid="stMainBlockContainer"] { background: var(--canvas); }
+.page-eyebrow b, .sec::before { color: var(--emphasis); }
 .stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"], .stApp [data-baseweb="textarea"],
 .stApp [data-baseweb="select"] > div { background-color: var(--surface) !important; border-color: var(--line) !important; }
 .stApp input, .stApp textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text) !important; }
@@ -1297,9 +1183,10 @@ DARK_CSS = """
 .stApp [data-testid="stCode"] * { color: var(--text) !important; }
 .stApp [data-testid="stDataFrame"] { filter: invert(1) hue-rotate(180deg); }
 .stApp [data-testid="stSpinner"] { color: var(--secondary); }
+.stApp .btn.primary, .stApp .nav-cta, .stApp .brand-mark-frame { color: var(--canvas); }
+.stApp .btn.primary:hover, .stApp .nav-cta:hover { color: var(--canvas); }
 </style>
 """
-
 
 def theme_css() -> str:
     return DARK_CSS if get_theme() == "dark" else ""

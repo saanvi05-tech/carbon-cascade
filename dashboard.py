@@ -25,10 +25,11 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -39,8 +40,10 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+import cloud_baseline
 import data_protection
 import database as cc_db
+import grid_intensity as grid
 import prompt_cache
 import site_features as sf
 from config import get_setting
@@ -58,796 +61,29 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-C = {
-    "bg": "#F2F5F3",
-    "panel": "#FFFFFF",
-    "line": "#D5DDD8",
-    "text": "#17342C",
-    "secondary": "#65746B",
-    "green": "#123A31",
-    "cyan": "#46A8E8",
-    "blue": "#C06642",
-    "amber": "#F0A93C",
-    "red": "#C06642",
-    "grey": "#D5DDD8",
-}
-
-CHART_COLORS = [C["green"], C["cyan"], C["blue"], C["amber"], C["secondary"]]
-
-REPO_URL = "https://github.com/saanvi05-tech/carbon-cascade"
-ISSUES_URL = f"{REPO_URL}/issues"
-
-LOCAL = "Local Qwen"
-CLOUD = "Cloud Gemini"
-UNKNOWN = "Unknown"
-FAILED_STATUS = "Failed"
-SUCCESS_STATUSES = ("Success", "Fallback", "Escalated")
-INFERENCE_STATUSES = ("Success", "Escalated")
-NON_INFERENCE_PROVIDERS = {"local demo", "unavailable", "prompt cache", "none"}
-TIER_COLORS = {LOCAL: C["green"], CLOUD: C["cyan"], UNKNOWN: C["grey"]}
-COMPLEXITY_ORDER = ["Simple", "Moderate", "Complex", "Unknown"]
-COMPLEXITY_COLORS = {
-    "Simple": C["green"],
-    "Moderate": C["cyan"],
-    "Complex": C["blue"],
-    "Unknown": C["grey"],
-}
-
-EXPECTED_COLS = [
-    "id", "timestamp", "prompt", "complexity", "selected_model", "provider",
-    "latency_ms", "energy_wh", "co2e_g", "escalated", "quality_check",
-    "quality_reason", "routing_reason", "request_status", "error_message", "measurement_method",
-    "grid_intensity",
-]
-
-PAGES = [
-    "Command center",
-    "Routing intelligence",
-    "Energy analytics",
-    "Model comparison",
-    "Live inference logs",
-    "Benchmark analysis",
-    "System architecture",
-]
-PAGE_SLUGS = {
-    "Command center": "command-center",
-    "Routing intelligence": "routing-intelligence",
-    "Energy analytics": "energy-analytics",
-    "Model comparison": "model-comparison",
-    "Live inference logs": "live-inference-logs",
-    "Benchmark analysis": "benchmark-analysis",
-    "System architecture": "system-architecture",
-}
-PAGE_BY_SLUG = {v: k for k, v in PAGE_SLUGS.items()}
-
-METHODOLOGY = [
-    "GPU energy comes from NVML power sampling during the monitoring window. "
-    "It includes everything the GPU did in that window (display output, other "
-    "processes), so it is an upper bound on what the model itself used.",
-    "Cloud (Gemini) energy is not measured and not estimated. It is shown as N/A.",
-    "CO₂e is displayed exactly as recorded in the database. This dashboard does "
-    "not calculate or infer it, and totals are partial when some rows have no value.",
-    "When the local worker has a configured grid intensity (gCO₂e/kWh), it records "
-    "CO₂e from measured NVML energy and stores the factor used with each row. It is "
-    "an estimate based on that factor, not a direct measurement; without it CO₂e "
-    "stays N/A.",
-    "Energy per request is only meaningful when the monitoring window covered a "
-    "single request. Concurrent requests share one window.",
-    "Average GPU power is total measured energy divided by total latency of the "
-    "same requests, so it describes the monitoring windows, not an idle baseline.",
-    "Latency figures use completed inference calls only. Demo, cache, unknown and "
-    "failed rows are excluded because they are not model inference.",
-    "Median and p95 latency are shown next to the average: a single slow cloud call "
-    "can dominate the mean, but not the typical experience.",
-    "The exact-prompt cache stores only a keyed hash of the question and an "
-    "encrypted answer. Cache hits are logged separately and never billed as inference.",
-    "Run receipts include the logged request id and a keyed prompt fingerprint, "
-    "never the question text. They can be downloaded as JSON for verification.",
-    "Cloud Gemini requires an explicit cost acknowledgement on every browser "
-    "session, and an optional daily cap can stop further cloud runs.",
-]
-
-CSS = """
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap');
-
-:root {
-  /* Approved semantic palette - forest leads, the rest are accents */
-  --forest: #123A31;
-  --forest-deep: #0D2B24;
-  --terra: #C06642;
-  --sky: #46A8E8;
-  --amber: #F0A93C;
-  --forest-wash: #E7EFEA;
-  --sky-wash: #E6F3FB;
-  --terra-wash: #F8E7DE;
-  --amber-wash: #FDF1D9;
-
-  /* Legacy token names keep every component consistent without a rewrite */
-  --ink: var(--forest);
-  --canvas: #F2F5F3;
-  --surface: #FFFFFF;
-  --sage: var(--forest-wash);
-  --mist: #BFE7FA;
-  --lavender: var(--amber-wash);
-  --line: #D5DDD8;
-  --moss: var(--forest);
-  --text: #17342C;
-  --secondary: #65746B;
-  --caption: #65746B;
-  --white: #FFFFFF;
-  --local: var(--forest);
-  --bad: var(--terra);
-
-  --sans: 'Fira Sans', system-ui, sans-serif;
-  --serif: 'Instrument Serif', Georgia, serif;
-  --mono: 'Fira Code', ui-monospace, monospace;
-
-  /* Modular type scale */
-  --fs-micro: 11px;
-  --fs-small: 13px;
-  --fs-body: 15px;
-  --fs-lede: 16px;
-  --fs-title: 17px;
-  --fs-card-title: 24px;
-  --fs-value: 32px;
-  --fs-display: 46px;
-
-  --ease: cubic-bezier(.22, 1, .36, 1);
-  --head-actions-width: 236px;
-  --radius: 4px;
-  --radius-sm: 2px;
-  --wash: rgba(18, 58, 49, .04);
-}
-
-html, main.stMain { scroll-behavior: smooth; scroll-padding-top: 108px; }
-.stApp :is(h1, h2, h3) { scroll-margin-top: 108px; }
-html, body { overflow-x: hidden; }
-.stApp, .stApp *, .stApp *::before, .stApp *::after { box-sizing: border-box; }
-.stApp { color: var(--text); font-family: var(--sans); font-size: var(--fs-body);
-  background: var(--canvas); counter-reset: sec; }
-.stApp p, .stApp label, .stApp input, .stApp textarea, .stApp button,
-.stApp select, .stApp li, .stApp a,
-.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6 { font-family: var(--sans); }
-.stApp p { line-height: 1.6; }
-.stApp [data-testid="stCaptionContainer"] { opacity: 1; }
-.stApp [data-testid="stCaptionContainer"] p { color: var(--caption); }
-.stApp :is(code, pre, kbd, .kpi-label, .kpi-value, .kpi-delta, .tag,
-  .stage .row b, .page-meta, .page-eyebrow, .db-chip, .head-status,
-  .nav-item i, .share-row b, .lead-label, .lead-value, .lead-sub,
-  .panel-note, .chart-axis, .legend, .dark-value, .dark-copy,
-  .split-row, .flow-step) {
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-}
-::selection { background: var(--sky-wash); color: var(--forest); }
-
-/* Streamlit chrome ------------------------------------------------------- */
-[data-testid="stHeader"] {
-  min-height: 40px;
-  background: var(--canvas);
-  border-bottom: 1px solid var(--line);
-}
-[data-testid="stAppDeployButton"], [data-testid="stSidebar"],
-[data-testid="stSidebarCollapsedControl"], [data-testid="stBottomBlockContainer"],
-.stAppHeader, [data-testid="stHeader"] {
-  display: none !important;
-}
-[data-testid="stMainBlockContainer"] {
-  max-width: 1480px;
-  margin: 0 auto;
-  padding: 0 clamp(20px, 3vw, 48px) 0;
-  background: var(--canvas);
-}
-footer { visibility: hidden; }
-.stApp :focus-visible, .stApp a:focus-visible, .stApp button:focus-visible,
-.stApp input:focus-visible, .stApp select:focus-visible {
-  outline: 2px solid var(--sky); outline-offset: 3px; border-radius: var(--radius-sm);
-}
-
-/* Top rail --------------------------------------------------------------- */
-.stApp .st-key-sitehead { position: sticky; top: 0; z-index: 100; }
-.site-head {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  grid-template-rows: auto auto;
-  align-items: center;
-  position: relative;
-  column-gap: 20px;
-  row-gap: 12px;
-  box-sizing: border-box;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--line);
-  background: var(--canvas);
-}
-.brand {
-  grid-column: 1; grid-row: 1; justify-self: start;
-  display: inline-flex; align-items: center; gap: 11px; width: auto; min-width: 0;
-  padding-right: 18px; border-right: 1px solid var(--line);
-  color: var(--text); text-decoration: none;
-}
-.stApp .brand-mark-frame {
-  position: relative;
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 32px; height: 32px; flex: 0 0 32px;
-  border: 1px solid var(--ink); border-radius: var(--radius-sm); background: var(--ink);
-  color: var(--canvas); font-family: var(--mono); font-size: 11px; font-weight: 600;
-  letter-spacing: -.06em; box-shadow: 2px 2px 0 var(--terra);
-  transition: box-shadow 160ms var(--ease), transform 160ms var(--ease);
-}
-.brand-mark-frame::after {
-  content: ""; position: absolute; right: 4px; bottom: 4px;
-  width: 4px; height: 4px; border: 1px solid var(--canvas);
-  border-radius: 1px; background: var(--terra);
-}
-.brand:hover .brand-mark-frame { transform: translateY(-1px); box-shadow: 3px 3px 0 var(--terra); }
-.brand-copy { min-width: 0; }
-.brand-title { display: block; font-size: 13px; font-weight: 600; line-height: 17px;
-  letter-spacing: .13em; text-transform: uppercase; }
-.brand-sub { display: block; margin-top: 2px; color: var(--secondary);
-  font-family: var(--mono); font-size: 11px; line-height: 14px; letter-spacing: .08em;
-  text-transform: uppercase; }
-.nav {
-  grid-column: 1 / -1; grid-row: 2;
-  display: flex; align-items: center; gap: 2px; min-width: 0;
-  min-height: 42px; padding: 0; overflow-x: auto; scrollbar-width: none;
-  scroll-snap-type: x proximity;
-}
-.nav::-webkit-scrollbar { display: none; }
-.nav-label {
-  flex: 0 0 auto; margin-right: 8px; padding: 0 12px 0 2px;
-  border-right: 1px solid var(--line); color: var(--secondary);
-  font: 600 var(--fs-micro) var(--mono); letter-spacing: .1em; line-height: 15px;
-  text-transform: uppercase; white-space: nowrap;
-}
-.nav-item {
-  position: relative; display: inline-flex; align-items: center; gap: 7px;
-  min-height: 36px; padding: 6px 10px; border: 1px solid transparent;
-  border-radius: var(--radius-sm); color: var(--text);
-  font-size: var(--fs-small); line-height: 18px; white-space: nowrap; text-decoration: none;
-  scroll-snap-align: start;
-  transition: color 160ms var(--ease), background-color 160ms var(--ease),
-    border-color 160ms var(--ease), transform 160ms var(--ease);
-}
-.nav-item i { display: inline-block; width: 4px; height: 4px; flex: 0 0 4px;
-  border-radius: 50%; background: var(--line);
-  transition: background-color 160ms var(--ease), transform 160ms var(--ease); }
-.nav-item span { position: relative; }
-.nav-item span::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: -5px; height: 1px;
-  background: var(--ink); transform: scaleX(0); transform-origin: left;
-  transition: transform 180ms var(--ease);
-}
-.nav-item:hover { color: var(--text); background: var(--surface); border-color: var(--line);
-  transform: translateY(-1px); }
-.nav-item:hover i, .nav-item.is-active i { background: var(--sky); transform: scale(1.25); }
-.nav-item:hover span::after, .nav-item.is-active span::after { transform: scaleX(1); }
-.nav-item:focus-visible { outline-offset: -3px; }
-.nav-item.is-active { color: var(--forest); background: var(--surface);
-  border-color: var(--line); font-weight: 600; box-shadow: inset 0 -2px 0 var(--sky); }
-.head-status {
-  grid-column: 2; grid-row: 1; justify-self: start;
-  display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
-  border: 1px solid #CDE7F8; border-radius: 999px; background: var(--sky-wash);
-  color: var(--secondary); font-family: var(--mono); font-size: var(--fs-micro);
-  line-height: 15px; letter-spacing: .05em; white-space: nowrap;
-}
-.head-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--sky);
-  box-shadow: 0 0 0 3px rgba(70, 168, 232, .18); }
-.head-status b { color: #17627F; font-weight: 600; }
-.head-action-slot { grid-column: 3; grid-row: 1; display: block;
-  width: var(--head-actions-width); height: 42px; }
-.st-key-sitehead .st-key-headactions {
-  position: absolute; top: 12px; right: 0; z-index: 120;
-  display: flex; align-items: center; justify-content: flex-end; gap: 4px;
-  width: var(--head-actions-width) !important; height: 42px;
-  padding: 3px; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--surface); box-shadow: 0 2px 8px rgba(18, 58, 49, .06);
-  pointer-events: none;
-}
-.st-key-headactions > div, .st-key-headactions > div > div {
-  flex: 0 0 auto !important; width: auto !important; pointer-events: auto;
-}
-/* The portal is anchored to the trigger, so pull it back to the header edge. */
-[data-testid="stPopoverBody"][aria-label="Search"] {
-  translate: calc(var(--head-actions-width) - 340px) 0 !important;
-}
-.stApp .nav-cta {
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  min-height: 36px; margin-left: auto; padding: 7px 11px;
-  border: 1px solid var(--ink); border-radius: var(--radius-sm); background: var(--ink);
-  color: var(--canvas); font-family: var(--mono); font-size: var(--fs-micro); font-weight: 600;
-  letter-spacing: .08em; line-height: 15px; text-decoration: none; text-transform: uppercase;
-  white-space: nowrap; scroll-snap-align: end;
-  transition: background-color 160ms var(--ease), border-color 160ms var(--ease),
-    color 160ms var(--ease), transform 160ms var(--ease), box-shadow 160ms var(--ease);
-}
-.nav-cta::after { content: ""; width: 7px; height: 7px; flex: 0 0 7px;
-  border-top: 1.5px solid currentColor; border-right: 1.5px solid currentColor;
-  transform: rotate(45deg); transition: transform 180ms var(--ease); }
-.stApp .nav-cta:hover { background: var(--forest); border-color: var(--forest);
-  color: var(--white); transform: translateY(-1px); box-shadow: 0 5px 14px rgba(18, 58, 49, .20); }
-.nav-cta:hover::after { transform: translate(2px, -2px); }
-.nav-cta:focus-visible { outline-offset: 2px; }
-
-.mobile-nav { grid-column: 1 / -1; grid-row: 2; display: none; }
-.menu-toggle {
-  display: inline-flex; align-items: center; gap: 9px; min-height: 40px; padding: 8px 11px;
-  border: 1px solid var(--ink); border-radius: var(--radius-sm); background: var(--ink);
-  color: var(--canvas); font-family: var(--mono); font-size: var(--fs-micro); font-weight: 600;
-  letter-spacing: .08em; line-height: 15px; text-transform: uppercase; cursor: pointer;
-  list-style: none; transition: background-color 160ms var(--ease), transform 160ms var(--ease);
-}
-.menu-toggle::-webkit-details-marker { display: none; }
-.menu-toggle::marker { content: ""; }
-.menu-toggle:hover { background: var(--forest); transform: translateY(-1px); }
-.menu-label::after { content: "Menu"; }
-.mobile-nav[open] .menu-label::after { content: "Close"; }
-.menu-icon { display: grid; gap: 3px; width: 14px; flex: 0 0 14px; }
-.menu-icon span { display: block; height: 1px; background: currentColor;
-  transition: transform 160ms var(--ease), opacity 160ms var(--ease); }
-.mobile-nav[open] .menu-icon span:nth-child(1) { transform: translateY(4px) rotate(45deg); }
-.mobile-nav[open] .menu-icon span:nth-child(2) { opacity: 0; }
-.mobile-nav[open] .menu-icon span:nth-child(3) { transform: translateY(-4px) rotate(-45deg); }
-.mobile-panel {
-  position: absolute; top: calc(100% + 1px); left: 0; right: 0; z-index: 110;
-  padding: 8px; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--surface); box-shadow: 0 18px 44px rgba(18, 58, 49, .16);
-  animation: cc-in 160ms var(--ease) backwards;
-}
-.mobile-panel .nav { display: grid; grid-template-columns: 1fr; width: 100%;
-  gap: 2px; min-height: 0; padding: 0; overflow: visible; scroll-snap-type: none; }
-.mobile-panel .nav-label { display: none; }
-.mobile-panel .nav-item { width: 100%; min-height: 42px; font-size: var(--fs-small); }
-.mobile-panel .nav-cta { width: 100%; justify-content: space-between; margin: 4px 0 0; }
-
-/* Header actions and data controls --------------------------------------- */
-.st-key-headactions button,
-.st-key-headactions [data-testid="stButton"] button {
-  display: inline-flex; align-items: center; gap: 6px; height: 32px !important;
-  min-height: 32px !important; padding: 0 10px !important; border-radius: 2px;
-  font-size: 12px; font-weight: 600; box-shadow: none;
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease),
-    box-shadow 140ms var(--ease), transform 140ms var(--ease); }
-.st-key-navsearch button { border: 1px solid var(--line) !important;
-  background: var(--canvas) !important; color: var(--text) !important; }
-.st-key-navsearch button:hover,
-.st-key-navsearch button[aria-expanded="true"] {
-  border-color: var(--sky) !important; background: var(--sky-wash) !important; color: var(--forest) !important; }
-.st-key-navtools button { border: 1px solid var(--ink) !important;
-  background: var(--ink) !important; color: var(--canvas) !important; }
-.st-key-navtools button:hover { background: var(--forest) !important;
-  border-color: var(--forest) !important; color: var(--white) !important; transform: none;
-  box-shadow: 0 3px 10px rgba(18, 58, 49, .18); }
-.st-key-headactions button p { color: inherit !important; font-size: inherit; font-weight: 600; }
-.st-key-databar { display: flex; align-items: center; gap: 10px; min-height: 54px;
-  padding: 8px 0 10px; border-bottom: 1px solid var(--line); }
-.st-key-databar > div { flex: 0 0 auto !important; width: auto !important; }
-.st-key-databar > div:has(.databar-spacer) { flex: 1 1 auto !important; min-width: 12px; }
-.databar-label { flex: 0 0 auto; padding-right: 12px; border-right: 1px solid var(--line);
-  color: var(--secondary); font: 600 var(--fs-micro) var(--mono); letter-spacing: .1em;
-  line-height: 15px; text-transform: uppercase; white-space: nowrap; }
-.databar-spacer { flex: 1 1 auto !important; min-width: 12px; }
-.db-chip { display: inline-flex; align-items: center; gap: 8px; padding: 0;
-  border: 0; background: transparent; color: var(--text); font-size: 12px;
-  letter-spacing: .06em; white-space: nowrap; }
-.db-chip i { width: 5px; height: 5px; border-radius: 50%; background: var(--moss); }
-.db-chip b { color: var(--text); font-weight: 600; }
-.db-chip span { color: var(--moss); }
-.st-key-databar button,
-.st-key-databar [data-testid="stButton"] button,
-.st-key-databar [data-testid="stBaseButton-secondary"] {
-  min-height: 34px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
-  background: var(--ink); color: var(--white); font-size: 12px;
-  font-weight: 600; box-shadow: 0 1px 2px rgba(18, 58, 49, .12);
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease),
-    box-shadow 140ms var(--ease); }
-.st-key-databar button:hover,
-.st-key-databar [data-testid="stButton"] button:hover,
-.st-key-databar [data-testid="stBaseButton-secondary"]:hover {
-  background: var(--forest); border-color: var(--forest); color: var(--white);
-  box-shadow: 0 4px 12px rgba(18, 58, 49, .18); }
-.st-key-databar button p,
-.st-key-databar [data-testid="stButton"] button p,
-.st-key-databar [data-testid="stBaseButton-secondary"] p { color: var(--white); font-weight: 600; }
-.st-key-databar [data-testid="stLinkButton"] a {
-  display: inline-flex; align-items: center; min-height: 34px; padding: 0 11px;
-  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
-  color: var(--text) !important; font-size: var(--fs-small); text-decoration: none !important;
-  transition: color 140ms var(--ease), border-color 140ms var(--ease),
-    background-color 140ms var(--ease); }
-.st-key-databar [data-testid="stLinkButton"] a:hover { color: var(--text) !important;
-  border-color: var(--ink); background: var(--sage); }
-.context-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
-  min-height: 36px; margin-top: 8px; padding: 8px 12px;
-  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
-  color: var(--text); font-family: var(--mono); font-size: 11px; line-height: 15px; }
-.context-strip b { color: var(--text); font-weight: 600; }
-.context-strip i { display: inline-block; width: 5px; height: 5px; margin-right: 7px;
-  background: var(--ink); vertical-align: middle; }
-.context-strip span + span::before { content: "/"; margin-right: 14px; color: var(--moss); }
-[data-testid="stPopover"] { border: 1px solid var(--line) !important;
-  background: var(--surface) !important; box-shadow: 0 16px 40px rgba(37,59,55,.16) !important; }
-[data-testid="stPopover"] [data-testid="stTextInputRootElement"],
-[data-testid="stPopover"] [data-testid="stNumberInputContainer"] {
-  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
-[data-testid="stPopover"] [data-testid="stTextInputField"] input,
-[data-testid="stPopover"] [data-testid="stNumberInputField"] { color: var(--text); }
-[data-testid="stPopover"] [data-testid="stWidgetLabel"] p { color: var(--text);
-  font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .06em; }
-[data-testid="stWidgetLabel"] p { color: var(--text); font-size: var(--fs-small); }
-
-/* Buttons elsewhere ------------------------------------------------------ */
-.stApp [data-testid="stBaseButton-primary"] {
-  min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
-  background: var(--ink); color: var(--white); box-shadow: 0 1px 2px rgba(18, 58, 49, .12); }
-.stApp [data-testid="stBaseButton-primary"] p { color: var(--white); font-weight: 600; }
-.stApp [data-testid="stBaseButton-primary"]:hover { background: var(--forest-deep);
-  border-color: var(--forest-deep); }
-.stApp [data-testid="stBaseButton-secondary"] {
-  min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
-  background: var(--ink); color: var(--white); }
-.stApp [data-testid="stBaseButton-secondary"] p { color: var(--white); font-weight: 600; }
-.stApp [data-testid="stBaseButton-secondary"]:hover { background: var(--forest-deep);
-  border-color: var(--forest-deep); }
-.stApp [data-testid="stDownloadButton"] button {
-  min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--ink);
-  background: var(--ink); color: var(--white); }
-.stApp [data-testid="stDownloadButton"] button p { color: var(--white); font-weight: 600; }
-.stApp [data-testid="stLinkButton"] a, .stLinkButton a {
-  min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--line);
-  background: var(--surface); color: var(--text) !important;
-  font-size: 12px; font-weight: 600; text-decoration: none !important; }
-.stApp [data-testid="stIconMaterial"] { font-size: 16px; line-height: 1; opacity: .85; }
-.stApp :is(button, a):hover [data-testid="stIconMaterial"] { opacity: 1; }
-.stApp :is([data-testid="stBaseButton-primary"], [data-testid="stBaseButton-secondary"],
-  [data-testid="stDownloadButton"] button, [data-testid="stLinkButton"] a,
-  [data-testid="stPopoverButton"] button, [data-testid="stButton"] button) {
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease),
-    color 140ms var(--ease), box-shadow 140ms var(--ease), transform 120ms var(--ease); }
-.stApp :is([data-testid="stBaseButton-primary"], [data-testid="stBaseButton-secondary"],
-  [data-testid="stDownloadButton"] button, [data-testid="stLinkButton"] a,
-  [data-testid="stPopoverButton"] button, [data-testid="stButton"] button):active,
-.nav-item:active { transform: translateY(1px) scale(.985); }
-.stApp [data-testid="stDataFrame"] { max-width: 100%; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius); }
-.stApp [data-testid="stDataFrame"] [role="columnheader"] {
-  background: var(--sage); color: var(--text);
-  font-family: var(--sans); font-weight: 600; letter-spacing: .06em;
-  font-size: var(--fs-micro); text-transform: uppercase; font-variant-numeric: tabular-nums; }
-.stApp [data-testid="stDataFrame"] [role="gridcell"] { color: var(--text);
-  font-size: var(--fs-small); font-variant-numeric: tabular-nums; }
-.stApp [data-testid="stDataFrame"] tbody tr:nth-child(even) [role="gridcell"] {
-  background: var(--wash); }
-.stApp [data-testid="stDataFrame"] tbody tr:hover [role="gridcell"] {
-  background: var(--sage); }
-.stApp [data-testid="stExpander"] { border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--surface); }
-.stApp [data-testid="stPlotlyChart"] { border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--surface); padding: 8px 8px 4px; }
-.stApp [data-testid="stPlotlyChart"] .modebar { opacity: .14;
-  transition: opacity 140ms var(--ease); }
-.stApp [data-testid="stPlotlyChart"]:hover .modebar { opacity: .75; }
-
-/* Landing workspace ------------------------------------------------------ */
-.hero { display: grid; grid-template-columns: minmax(0, 2.15fr) minmax(280px, .85fr);
-  gap: 16px; margin: 20px 0 0; }
-.hero > * { min-width: 0; }
-.primary { display: grid; gap: 16px; align-content: start; }
-.side { display: grid; grid-template-rows: auto 1fr; gap: 16px; align-content: start; }
-.lead-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px; background: var(--line); border: 1px solid var(--line);
-  border-radius: var(--radius); overflow: hidden; }
-.lead { padding: 14px 16px; background: var(--surface); }
-.lead.primary-cell { background: var(--sage); }
-.lead-label { color: var(--secondary); font-size: var(--fs-micro); line-height: 15px;
-  letter-spacing: .1em; text-transform: uppercase; }
-.lead-value { margin-top: 8px; color: var(--forest); font-size: var(--fs-value); font-weight: 600;
-  line-height: 34px; letter-spacing: -.035em; }
-.lead-value small { font-size: var(--fs-small); font-weight: 500; color: var(--secondary);
-  letter-spacing: 0; }
-.lead-sub { margin-top: 5px; color: var(--secondary); font-size: var(--fs-small); line-height: 18px; }
-.panel { padding: 16px 18px; border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--surface); }
-.panel-head { display: flex; align-items: baseline; justify-content: space-between;
-  gap: 16px; margin-bottom: 12px; }
-.eyebrow { color: var(--terra); font-family: var(--mono); font-size: var(--fs-micro);
-  line-height: 15px; letter-spacing: .1em; text-transform: uppercase; }
-.panel-title { margin: 5px 0 0; font-size: var(--fs-title); font-weight: 600;
-  line-height: 23px; letter-spacing: -.02em; }
-.panel-title em { font-family: var(--serif); font-weight: 400; font-style: italic; }
-.panel-note { color: var(--secondary); font-size: var(--fs-small); white-space: nowrap; }
-.chart-panel { padding-bottom: 12px; }
-.chart-grid { position: relative; height: 200px; border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line); }
-.gridline { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--line); }
-.gridline.g1 { top: 25%; } .gridline.g2 { top: 50%; } .gridline.g3 { top: 75%; }
-.bars { position: absolute; inset: 16px 8px 12px; display: flex; align-items: flex-end;
-  gap: 5px; }
-.bar { flex: 1; min-height: 3px; border-radius: 2px 2px 0 0; background: var(--mist); }
-.bar.local { background: var(--local); }
-.bar.cloud { background: var(--lavender); }
-.chart-axis { display: flex; justify-content: space-between; margin-top: 8px;
-  color: var(--secondary); font-size: var(--fs-micro); letter-spacing: .05em; }
-.legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px;
-  color: var(--secondary); font-size: var(--fs-small); }
-.legend i { display: inline-block; width: 6px; height: 6px; margin-right: 6px;
-  border-radius: 50%; vertical-align: 1px; }
-.dark-panel { padding: 18px; border: 1px solid var(--ink); border-radius: var(--radius);
-  background: var(--ink); color: var(--canvas); }
-.dark-panel .eyebrow { color: var(--mist); }
-.dark-value { margin: 10px 0 4px; color: var(--canvas); font-size: var(--fs-value); font-weight: 600;
-  line-height: 1; letter-spacing: -.035em; }
-.dark-value small { font-size: var(--fs-small); color: var(--mist); }
-.dark-copy { color: var(--mist); font-size: var(--fs-small); line-height: 19px; }
-.split { display: grid; gap: 8px; margin-top: 16px; }
-.split-row { display: grid; grid-template-columns: 66px 1fr 44px; gap: 9px;
-  align-items: center; color: var(--mist); font-size: var(--fs-micro); }
-.split-row b { color: var(--canvas); font-weight: 600; text-align: right; }
-.split-track { height: 4px; overflow: hidden; border-radius: 2px;
-  background: rgba(18, 58, 49, .18); }
-.split-track i { display: block; height: 100%; border-radius: 2px; background: var(--sky); }
-.flow-panel { padding: 16px 18px; }
-.flow-step { display: grid; grid-template-columns: 14px 1fr auto; gap: 10px;
-  align-items: center; min-height: 36px; border-bottom: 1px solid var(--line);
-  font-size: var(--fs-small); }
-.flow-step:last-child { border-bottom: 0; }
-.flow-step .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--moss); }
-.flow-step b { color: var(--text); font-weight: 600; }
-.flow-step span { color: var(--text); font-family: var(--sans); }
-.flow-step em { color: var(--text); font-style: normal; font-weight: 500; }
-
-/* Page header and sections ---------------------------------------------- */
-.page-head { margin: 20px 0 6px; }
-.page-eyebrow { display: flex; align-items: center; gap: 12px; color: var(--secondary);
-  font-size: var(--fs-micro); line-height: 15px; letter-spacing: .1em; text-transform: uppercase; }
-.page-eyebrow b { color: var(--terra); font-weight: 600; }
-.page-eyebrow i { flex: 1 1 auto; height: 1px; background: var(--line); }
-.page-title-row { display: flex; align-items: baseline; justify-content: space-between;
-  gap: 24px; margin-top: 10px; }
-.page-head h1 { margin: 0; max-width: 24ch; color: var(--forest);
-  font-family: var(--serif); font-size: var(--fs-display); font-weight: 400; line-height: 1.06;
-  letter-spacing: -.02em; text-wrap: balance; }
-.page-meta { padding: 6px 9px; border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--surface); color: var(--secondary); font-size: var(--fs-micro);
-  letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
-.page-head p { margin: 8px 0 0; max-width: 76ch; color: var(--secondary);
-  font-size: var(--fs-lede); line-height: 1.6; }
-.sec { counter-increment: sec; display: grid;
-  grid-template-columns: 36px minmax(0, 1fr); gap: 10px; align-items: start;
-  margin: 24px 0 10px; }
-.sec::before { content: counter(sec, decimal-leading-zero); padding-top: 4px;
-  color: var(--terra); font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .06em; }
-.sec h2 { grid-column: 2; margin: 0; font-size: var(--fs-title); font-weight: 600;
-  line-height: 23px; letter-spacing: -.015em; }
-.sec p { grid-column: 2; margin: 4px 0 0; color: var(--secondary);
-  font-size: var(--fs-small); line-height: 20px; }
-
-/* KPI band --------------------------------------------------------------- */
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 1px; margin: 10px 0 20px; border: 1px solid var(--ink);
-  border-radius: var(--radius); background: var(--forest-wash); overflow: hidden; }
-.kpi { position: relative; display: flex; flex-direction: column; min-height: 136px;
-  padding: 16px 18px; background: var(--ink); color: var(--canvas);
-  transition: background-color 140ms var(--ease), transform 140ms var(--ease);
-  animation: cc-in 260ms var(--ease) backwards; }
-.kpi::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
-  background: var(--kpi-accent, var(--sky)); }
-.kpi--green { --kpi-accent: var(--forest); }
-.kpi--cyan { --kpi-accent: var(--sky); }
-.kpi--blue { --kpi-accent: var(--terra); }
-.kpi--amber { --kpi-accent: var(--amber); }
-.kpi--red { --kpi-accent: var(--terra); }
-.kpi:first-child { background: var(--forest-deep); }
-.kpi:hover { background: var(--forest-deep); transform: translateY(-2px); }
-.kpi-label { color: var(--mist); font-size: var(--fs-micro); line-height: 15px;
-  letter-spacing: .1em; text-transform: uppercase; }
-.kpi-value { margin: 10px 0 3px; color: var(--canvas); font-family: var(--sans);
-  font-size: var(--fs-value); font-weight: 600; line-height: 34px; letter-spacing: -.035em; }
-.kpi-value.na { color: var(--mist); }
-.kpi-sub { color: var(--mist); font-size: var(--fs-small); line-height: 18px; }
-.kpi-delta { margin-top: auto; padding-top: 8px; color: var(--mist);
-  font-size: var(--fs-micro); line-height: 15px; letter-spacing: .04em; }
-.kpi:nth-child(2) { animation-delay: 30ms; } .kpi:nth-child(3) { animation-delay: 60ms; }
-.kpi:nth-child(4) { animation-delay: 90ms; } .kpi:nth-child(5) { animation-delay: 120ms; }
-.kpi:nth-child(6) { animation-delay: 150ms; } .kpi:nth-child(7) { animation-delay: 180ms; }
-.kpi:nth-child(8) { animation-delay: 210ms; }
-
-/* Ranked share ----------------------------------------------------------- */
-.share-panel { padding: 14px 16px; border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--surface); }
-.share-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 54px; gap: 12px;
-  align-items: center; min-height: 32px; border-bottom: 1px solid var(--line); }
-.share-row:last-child { border-bottom: 0; }
-.share-row:hover { background: var(--wash); }
-.share-row span { color: var(--text); font-size: var(--fs-small); }
-.share-bar { height: 4px; border-radius: var(--radius-sm); background: var(--forest-wash); }
-.share-bar i { display: block; height: 100%; }
-.share-bar i.local { background: var(--forest); }
-.share-bar i.cloud { background: var(--sky); }
-.share-bar i.other { background: var(--terra); }
-.share-row b { color: var(--forest); font-size: var(--fs-small); font-weight: 600; text-align: right; }
-
-/* Flow and architecture -------------------------------------------------- */
-.flow { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 1px; margin: 10px 0 20px; border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--line); }
-.stage { min-width: 0; padding: 12px 14px; border-radius: var(--radius-sm);
-  background: var(--surface); transition: background-color 140ms var(--ease); }
-.stage:hover { background: var(--sage); }
-.stage h2 { margin: 0 0 10px; color: var(--text); font-size: var(--fs-small); font-weight: 600;
-  letter-spacing: .01em; }
-.stage .row { display: flex; justify-content: space-between; gap: 8px;
-  padding: 4px 0; border-top: 1px solid var(--line); color: var(--text);
-  font-size: 12px; line-height: 17px; }
-.stage .row b { color: var(--text); font-weight: 600; font-size: 12px; }
-.stage .row b[class]::before { content: ""; display: inline-block; width: 5px; height: 5px;
-  margin-right: 6px; border-radius: 50%; vertical-align: middle; }
-.stage .row b.tone-ink::before { background: var(--forest); }
-.stage .row b.tone-green::before { background: var(--forest); }
-.stage .row b.tone-cyan::before { background: var(--sky); }
-.stage .row b.tone-blue::before { background: var(--terra); }
-.stage .row b.tone-amber::before { background: var(--amber); }
-.stage .row b.tone-red::before { background: var(--terra); }
-.stage .row b.tone-grey::before { background: var(--secondary); }
-.layer { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px;
-  align-items: start; padding: 13px 16px; border: 1px solid var(--line);
-  border-top: 0; border-radius: var(--radius-sm); background: var(--surface);
-  transition: background-color 140ms var(--ease); }
-.layer:first-of-type { border-top: 1px solid var(--line); }
-.layer:hover { background: var(--sage); }
-.layer h2 { margin: 0; font-size: 14px; font-weight: 600; }
-.layer h2::before { content: "— "; color: var(--terra); }
-.layer p { margin: 0; color: var(--text); font-size: var(--fs-small); line-height: 20px; }
-.tag { display: inline-block; margin: 0 4px 4px 0; padding: 2px 6px;
-  border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--forest-wash); color: var(--forest);
-  font-family: var(--mono); font-size: var(--fs-micro); line-height: 17px; }
-
-/* Notes ------------------------------------------------------------------ */
-.note { margin: 12px 0; padding: 14px 16px; border: 1px solid var(--line);
-  border-radius: var(--radius); border-left: 2px solid var(--forest); background: var(--surface);
-  color: var(--text); font-size: var(--fs-small); line-height: 20px; }
-.note.warn { border-left-color: var(--amber); background: var(--amber-wash); }
-.note.bad { border-left-color: var(--terra); background: var(--terra-wash); }
-.note b { color: var(--text); font-weight: 600; }
-.note code { padding: 0 4px; border: 1px solid var(--line);
-  color: var(--forest); font-family: var(--mono); font-size: var(--fs-micro); }
-.note ul { margin: 7px 0 0 18px; padding: 0; }
-.note li { margin: 4px 0; }
-
-/* Empty states ------------------------------------------------------------ */
-.empty-state { display: flex; align-items: center; gap: 14px; margin: 12px 0; padding: 16px;
-  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-.empty-mark { width: 30px; height: 30px; flex: 0 0 30px; display: grid; place-items: center;
-  border: 1px solid var(--line); border-radius: var(--radius-sm);
-  background: var(--sage); color: var(--text); font-family: var(--mono); font-size: 14px; }
-.empty-copy b { display: block; color: var(--forest); font-size: 14px; font-weight: 600; }
-.empty-copy p { margin: 5px 0 0; color: var(--secondary); font-size: var(--fs-small); line-height: 20px; }
-
-/* Footer ----------------------------------------------------------------- */
-.site-footer { margin: 28px 0 0; border-top: 1px solid var(--line); }
-.foot-top { display: flex; flex-wrap: wrap; align-items: center;
-  justify-content: space-between; gap: 14px 28px; padding: 16px 0; }
-.foot-brand { display: flex; gap: 11px; align-items: center; }
-.foot-mark { display: inline-flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; flex: 0 0 28px; border: 1px solid var(--line);
-  border-radius: var(--radius-sm); background: var(--surface); color: var(--text);
-  font-family: var(--mono); font-size: 10px; font-weight: 600; }
-.foot-brand b { display: block; font-size: var(--fs-small); font-weight: 600; letter-spacing: .1em; }
-.foot-brand p { margin: 3px 0 0; max-width: 52ch; color: var(--secondary);
-  font-size: 12px; line-height: 18px; }
-.foot-links { display: flex; flex-wrap: wrap; gap: 8px 20px; }
-.foot-links a { display: inline-flex; align-items: center; min-height: 40px;
-  color: var(--text); font-size: var(--fs-small); text-decoration: underline;
-  text-underline-offset: 4px; transition: color 140ms var(--ease); }
-.foot-links a:hover { color: var(--forest); }
-.foot-base { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px;
-  padding: 8px 0 14px; border-top: 1px solid var(--line);
-  color: var(--secondary); font-family: var(--mono); font-size: var(--fs-micro);
-  line-height: 16px; letter-spacing: .04em; }
-
-@keyframes cc-in {
-  from { opacity: 0; transform: translateY(5px); }
-  to { opacity: 1; transform: none; }
-}
-.page-head, .share-panel, .stage, .layer, .note, .site-footer {
-  animation: cc-in 240ms var(--ease) backwards;
-}
-
-/* Responsive ------------------------------------------------------------- */
-@media (max-width: 1180px) {
-  .head-status { display: none; }
-  .hero { grid-template-columns: 1fr; }
-  .side { grid-template-columns: 1fr 1fr; grid-template-rows: auto; }
-  .flow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-@media (max-width: 980px) {
-  :root { --head-actions-width: 220px; }
-  .site-head { grid-template-columns: auto 1fr; grid-template-rows: auto auto;
-    row-gap: 8px; padding: 10px 0; }
-  .brand { padding-right: 0; border-right: 0; }
-  .st-key-sitehead .st-key-headactions { top: 10px; }
-  .nav { display: none; }
-  .mobile-nav { display: block; }
-  .lead-row { grid-template-columns: 1fr; }
-}
-@media (max-width: 900px) {
-  .side { grid-template-columns: 1fr; }
-  .layer { grid-template-columns: 1fr; gap: 8px; }
-  .foot-top { align-items: flex-start; flex-direction: column; }
-}
-@media (max-width: 640px) {
-  :root { --head-actions-width: 206px; }
-  [data-testid="stMainBlockContainer"] { padding: 0 16px; }
-  .site-head { grid-template-columns: 1fr auto; }
-  .st-key-sitehead .st-key-headactions { top: 10px; padding: 2px; }
-  .st-key-headactions [data-testid="stPopoverButton"] button,
-  .st-key-headactions [data-testid="stButton"] button { min-height: 30px; padding: 0 8px; font-size: 11px; }
-  .brand-sub { display: none; }
-  .brand-title { font-size: 11px; }
-  .nav-item { min-height: 44px; padding: 10px; font-size: var(--fs-small); }
-  .panel, .dark-panel, .flow-panel { padding: 16px; }
-  .panel-head { flex-direction: column; gap: 4px; }
-  .chart-grid { height: 170px; }
-  .lead { padding: 14px 16px; }
-  .kpis { grid-template-columns: 1fr; }
-  .kpi { min-height: 110px; }
-  .page-head { margin-top: 22px; }
-  .page-title-row { flex-direction: column; gap: 8px; }
-  .page-head h1 { font-size: 28px; }
-  .sec { grid-template-columns: 32px minmax(0, 1fr); }
-  .flow { grid-template-columns: 1fr; }
-  .share-row { grid-template-columns: 92px minmax(0, 1fr) 48px; }
-  .foot-links { flex-direction: column; gap: 0; }
-  .foot-base { flex-direction: column; }
-}
-/* Judge path and live status --------------------------------------------- */
-.status-grid {
-  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 1px; margin: 12px 0 18px; border: 1px solid var(--line);
-  background: var(--line); border-radius: var(--radius-sm); overflow: hidden;
-}
-.status-item { min-width: 0; padding: 10px 12px; background: var(--surface); }
-.status-item span { display: block; color: var(--secondary);
-  font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .08em; text-transform: uppercase; }
-.status-item b { display: block; margin-top: 4px; color: var(--forest);
-  font-family: var(--mono); font-size: var(--fs-small); font-weight: 600; white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis; }
-.status-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px;
-  border-radius: 50%; background: var(--moss); vertical-align: 1px; }
-.status-dot.is-off { background: var(--secondary); }
-.status-dot.is-warn { background: var(--ink); }
-.judge-card {
-  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  gap: 0; margin: 0 0 18px; border: 1px solid var(--ink);
-  border-radius: var(--radius-sm); background: var(--surface); overflow: hidden;
-}
-.judge-copy { padding: 16px 18px; }
-.judge-copy .eyebrow { color: var(--secondary); }
-.judge-copy h2 { margin: 6px 0 6px; font-family: var(--serif); font-size: var(--fs-card-title); font-weight: 400; }
-.judge-copy p { margin: 0; color: var(--secondary); font-size: var(--fs-small); line-height: 1.55; }
-.judge-steps { display: grid; align-content: center; gap: 8px; padding: 16px 18px;
-  background: var(--sage); border-left: 1px solid var(--line); }
-.judge-step { display: flex; gap: 10px; align-items: baseline; color: var(--text);
-  font-family: var(--mono); font-size: 12px; line-height: 1.45; }
-.judge-step i { flex: 0 0 18px; font-style: normal; font-weight: 600; }
-@media (max-width: 900px) {
-  .status-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .judge-card { grid-template-columns: 1fr; }
-  .judge-steps { border-left: 0; border-top: 1px solid var(--line); }
-}
-@media (max-width: 640px) {
-  .status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .judge-copy h2 { font-size: 21px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  html, main.stMain { scroll-behavior: auto; }
-  *, *::before, *::after { animation-duration: .001ms !important;
-    animation-delay: 0ms !important; transition-duration: .001ms !important; }
-}
-</style>
-"""
-
+from constants import (
+    CHART_COLORS,
+    CLOUD,
+    COMPLEXITY_COLORS,
+    COMPLEXITY_ORDER,
+    EXPECTED_COLS,
+    FAILED_STATUS,
+    INFERENCE_STATUSES,
+    ISSUES_URL,
+    LOCAL,
+    NAV_LABELS,
+    NON_INFERENCE_PROVIDERS,
+    PAGE_BY_SLUG,
+    PAGE_SLUGS,
+    PAGES,
+    PROOF_PAGES,
+    REPO_URL,
+    SUCCESS_STATUSES,
+    TIER_COLORS,
+    UNKNOWN,
+    C,
+)
+from styles import CSS
 
 # --------------------------------------------------------------------------- #
 # Formatting helpers (missing -> "N/A", never 0)
@@ -856,25 +92,20 @@ footer { visibility: hidden; }
 def f_int(v) -> str:
     return "N/A" if pd.isna(v) else f"{int(v):,}"
 
-
 def f_num(v, digits: int = 1, unit: str = "") -> str:
     return "N/A" if pd.isna(v) else f"{v:,.{digits}f}{unit}"
-
 
 def f_sig(v, unit: str = "") -> str:
     """Four significant digits - suits tiny Wh / g values."""
     return "N/A" if pd.isna(v) else f"{v:.4g}{unit}"
 
-
 def f_pct(v) -> str:
     return f_num(v, 1, "%")
-
 
 def rgba(hex_color: str, alpha: float) -> str:
     h = hex_color.lstrip("#")
     r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
     return f"rgba({r},{g},{b},{alpha})"
-
 
 # --------------------------------------------------------------------------- #
 # Database access (read-only)
@@ -883,15 +114,16 @@ def rgba(hex_color: str, alpha: float) -> str:
 def _safe_db_path(path: str, *, allow_env: bool = False) -> str:
     return safe_db_path(path, APP_ROOT, allow_env=allow_env)
 
-
 def _ro_connection(path: str):
     """Validated, read-only SQLite connection; None means the path is not allowed."""
     safe = _safe_db_path(path, allow_env=True)
     if not safe:
         return None
-    uri = f"file:{Path(safe).as_posix()}?mode=ro"
+    # as_uri() percent-encodes '#', '?' and spaces. Building the URI by hand let
+    # those characters terminate the path before ?mode=ro, silently opening the
+    # database read-write.
+    uri = f"{Path(safe).resolve().as_uri()}?mode=ro"
     return closing(sqlite3.connect(uri, uri=True))
-
 
 def _has_routing_logs(path: str) -> bool:
     connection = _ro_connection(path)
@@ -905,7 +137,6 @@ def _has_routing_logs(path: str) -> bool:
             return row is not None
     except (sqlite3.Error, OSError, ValueError):
         return False
-
 
 def _db_candidates():
     """Likely database locations, most specific first."""
@@ -928,14 +159,12 @@ def _db_candidates():
         for p in APP_ROOT.glob(pattern)
     )
 
-
 def discover_db() -> str:
     for candidate in _db_candidates():
         safe = _safe_db_path(candidate, allow_env=True)
         if safe and _has_routing_logs(safe):
             return safe
     return ""
-
 
 @st.cache_data(ttl=30, show_spinner=False)
 def load_logs(db_path: str, limit: int, refresh_token: int) -> pd.DataFrame:
@@ -954,14 +183,12 @@ def load_logs(db_path: str, limit: int, refresh_token: int) -> pd.DataFrame:
             "SELECT * FROM routing_logs ORDER BY rowid DESC LIMIT ?", con, params=(limit,)
         )
 
-
 # --------------------------------------------------------------------------- #
 # Data preparation
 # --------------------------------------------------------------------------- #
 
 def _lower(s: pd.Series) -> pd.Series:
     return s.fillna("").astype(str).str.strip().str.lower()
-
 
 def inference_latency(d: pd.DataFrame) -> pd.Series:
     """Latency values that represent an actual model call, not a demo or cache."""
@@ -974,14 +201,12 @@ def inference_latency(d: pd.DataFrame) -> pd.Series:
     )
     return values[real].dropna()
 
-
 def _parse_time(s: pd.Series) -> pd.Series:
     try:
         t = pd.to_datetime(s, errors="coerce", utc=True, format="mixed")
     except (TypeError, ValueError):
         t = pd.to_datetime(s, errors="coerce", utc=True)
     return t.dt.tz_convert(None)
-
 
 def prepare(raw: pd.DataFrame) -> pd.DataFrame:
     """Normalise raw rows. Unknown or missing values stay NaN / 'Unknown'."""
@@ -1046,13 +271,13 @@ def prepare(raw: pd.DataFrame) -> pd.DataFrame:
     df["is_baseline"] = (m + " " + reason).str.contains("baseline|gemini_only|gemini-only|gemini only")
     return df
 
-
 def group_metrics(d: pd.DataFrame) -> dict:
     """Every number the comparison tables and charts need for one group of rows."""
     n = len(d)
     known = int((d["status_n"] != "Unknown").sum())
     failed = int((d["status_n"] == FAILED_STATUS).sum())
     succeeded = int(d["status_n"].isin(SUCCESS_STATUSES).sum())
+    unknown_status = int((d["status_n"] == "Unknown").sum())
     lat = inference_latency(d)
     en = d["energy_wh"].dropna()
     q_pass, q_fail = int((d["quality_n"] == "Pass").sum()), int((d["quality_n"] == "Fail").sum())
@@ -1063,6 +288,7 @@ def group_metrics(d: pd.DataFrame) -> dict:
         "requests": n,
         "succeeded": succeeded,
         "failed": failed,
+        "unknown_status": unknown_status,
         "success_rate": succeeded / known * 100 if known else nan,
         "failure_rate": failed / known * 100 if known else nan,
         "latency_n": len(lat),
@@ -1082,7 +308,6 @@ def group_metrics(d: pd.DataFrame) -> dict:
         "local_pct": (d["tier"] == LOCAL).sum() / tier_known * 100 if tier_known else nan,
         "esc_rate": d["escalated_b"].sum() / n * 100 if n else nan,
     }
-
 
 METRIC_ROWS = [
     ("Requests", "requests", f_int),
@@ -1106,48 +331,225 @@ METRIC_ROWS = [
     ("Escalation rate", "esc_rate", f_pct),
 ]
 
+# Side-by-side redesign: grouped rows keep every metric, but the centre column
+# states the difference instead of leaving judges to compare two raw cells.
+PERCENT_METRIC_KEYS = {
+    "success_rate", "failure_rate", "cache_rate", "energy_cov", "pass_rate", "esc_rate",
+}
+RATIO_METRIC_KEYS = {
+    "avg_latency", "median_latency", "p95_latency",
+    "energy_total", "energy_avg", "co2e_total",
+}
+DIFF_GROUPS = (
+    ("Routing and latency", [
+        ("Requests", "requests", f_int, "none", "All logged rows"),
+        ("Successful responses", "succeeded", f_int, "none", "Known successful responses"),
+        ("Success rate", "success_rate", f_pct, "high", "Known statuses only"),
+        ("Failure rate", "failure_rate", f_pct, "low", "Known statuses only; lower is better"),
+        ("Unknown status", "unknown_status", f_int, "none", "No recorded request status"),
+        ("Real inference calls", "latency_n", f_int, "none", "Demo, cache and failed rows excluded"),
+        ("Average inference latency", "avg_latency", lambda v: f_num(v, 0, " ms"), "low", "Real calls only; lower is better"),
+        ("Median inference latency", "median_latency", lambda v: f_num(v, 0, " ms"), "low", "Real calls only; lower is better"),
+        ("P95 inference latency", "p95_latency", lambda v: f_num(v, 0, " ms"), "low", "Real calls only; lower is better"),
+    ]),
+    ("Cache and energy", [
+        ("Exact cache hits", "cache_hits", f_int, "none", "No model call"),
+        ("Exact cache hit rate", "cache_rate", f_pct, "high", "No model call"),
+        ("GPU energy, total measured", "energy_total", lambda v: f_sig(v, " Wh"), "none", "Measured rows only; cloud is not estimated"),
+        ("GPU energy per request", "energy_avg", lambda v: f_sig(v, " Wh"), "low", "Measured rows only; lower is better"),
+        ("Requests with energy measured", "energy_cov", f_pct, "high", "Coverage of logged rows"),
+        ("CO₂e recorded", "co2e_total", lambda v: f_sig(v, " g"), "none", "Exactly as recorded; never derived here"),
+    ]),
+    ("Quality and follow-up", [
+        ("Quality checks passed", "q_pass", f_int, "high", "Checked answers that passed"),
+        ("Quality checks failed", "q_fail", f_int, "low", "Checked answers that failed"),
+        ("Quality not evaluated", "q_na", f_int, "low", "No recorded quality check"),
+        ("Quality pass rate", "pass_rate", f_pct, "high", "Of checked answers"),
+        ("Escalation rate", "esc_rate", f_pct, "low", "After a failed check or error; lower is better"),
+    ]),
+)
 
-def metrics_table(groups: dict[str, dict]) -> pd.DataFrame:
-    rows = {label: {name: fmt(m[key]) for name, m in groups.items()} for label, key, fmt in METRIC_ROWS}
-    return pd.DataFrame(rows).T.rename_axis("Metric")
+def _diff_badge(key: str, local, cloud, fmt, better: str) -> str:
+    """One compact verdict for a row, with N/A never treated as zero."""
+    if pd.isna(local) and pd.isna(cloud):
+        return '<span class="cmp-badge tie">N/A</span>'
+    if pd.isna(local):
+        return '<span class="cmp-badge tie">Cloud only</span><small>Local value is unavailable</small>'
+    if pd.isna(cloud):
+        return '<span class="cmp-badge tie">Local only</span><small>Cloud value is unavailable</small>'
+    if local == cloud:
+        return '<span class="cmp-badge tie">Tie</span>'
 
+    local_higher = local > cloud
+    hi_short = "Local" if local_higher else "Cloud"
+    lo_short = "Cloud" if local_higher else "Local"
 
-def trend_label(df: pd.DataFrame, fn, min_rows: int = 5) -> str:
-    """Last 7 days vs the 7 days before. Empty unless both windows hold enough rows."""
-    t = df.dropna(subset=["ts"])
-    if t.empty:
-        return ""
-    end = t["ts"].max()
-    cur = t[t["ts"] > end - pd.Timedelta(days=7)]
-    prev = t[(t["ts"] <= end - pd.Timedelta(days=7)) & (t["ts"] > end - pd.Timedelta(days=14))]
-    if len(cur) < min_rows or len(prev) < min_rows:
-        return ""
-    a, b = fn(cur), fn(prev)
-    if pd.isna(a) or pd.isna(b) or b == 0:
-        return ""
-    pct = (a - b) / abs(b) * 100
-    return f"{'up' if pct >= 0 else 'down'} {abs(pct):.1f}% vs prior 7 days"
+    # Latency ratios from the pilot sample are not benchmarks. Show direction only.
+    if key in RATIO_METRIC_KEYS:
+        direction = "Cloud" if not local_higher else "Local"
+        if key.startswith("energy"):
+            quantity = "energy"
+        elif key.startswith("co2e"):
+            quantity = "CO₂e"
+        else:
+            quantity = "latency"
+        if better == "none":
+            return (f'<span class="cmp-badge tie">{hi_short} higher</span>'
+                    '<small>Small sample, no ratio claimed</small>')
+        good = local_higher if better == "high" else not local_higher
+        return (f'<span class="cmp-badge {"good" if good else "warn"}">'
+                f'{lo_short} better</span>'
+                f'<small>{direction} {quantity} higher · small sample, no ratio claimed</small>')
 
+    if key in PERCENT_METRIC_KEYS:
+        magnitude, kind = f"{abs(local - cloud):.1f} pts", "pts"
+    else:
+        magnitude, kind = fmt(abs(local - cloud)), "value"
+
+    if better == "high":
+        cls = "good" if local_higher else "warn"
+        badge = f"{hi_short} leads"
+        note = f"{hi_short} +{magnitude}" if kind == "pts" else f"{hi_short} has {magnitude} more"
+    elif better == "low":
+        cls = "good" if not local_higher else "warn"
+        badge = f"{lo_short} better"
+        note = f"{hi_short} +{magnitude}" if kind == "pts" else f"{hi_short} has {magnitude} more"
+    else:
+        cls = "tie"
+        badge = f"{hi_short} +{magnitude}"
+        note = f"versus {lo_short}"
+
+    return (
+        f'<span class="cmp-badge {cls}">{html.escape(badge)}</span>'
+        f'<small>{html.escape(note)}</small>'
+    )
+
+def _diff_value_cell(value, fmt, tier: str, peak: float) -> str:
+    """Render a value plus a relative bar; missing values get a hatched bar."""
+    if pd.isna(value):
+        return (
+            '<td class="cmp-num na"><span>N/A</span>'
+            '<span class="cmp-track na"><i></i></span></td>'
+        )
+    width = max(0.0, min(100.0, abs(float(value)) / peak * 100)) if peak else 0.0
+    return (
+        f'<td class="cmp-num"><span>{html.escape(fmt(value))}</span>'
+        f'<span class="cmp-track"><i class="{tier}" style="width:{width:.1f}%"></i></span></td>'
+    )
+
+def model_verdict_html(groups: dict[str, dict]) -> str:
+    """Lead with the takeaway a judge should remember after five seconds."""
+    local, cloud = groups.get(LOCAL, {}), groups.get(CLOUD, {})
+    lreq, creq = local.get("requests", 0), cloud.get("requests", 0)
+    known = lreq + creq
+    if known:
+        share = lreq / known * 100
+        lead = (f"Local keeps {share:.0f}% of logged traffic on-device."
+                if lreq >= creq else
+                f"Cloud took {100 - share:.0f}% of logged requests by explicit choice.")
+    elif groups:
+        only = LOCAL if LOCAL in groups else CLOUD
+        lead = f"Only {only} records are available in this database."
+    else:
+        lead = "No model records are available in this database."
+
+    lat_l, lat_c = local.get("avg_latency", np.nan), cloud.get("avg_latency", np.nan)
+    ratio = 0.0
+    if not pd.isna(lat_l) and not pd.isna(lat_c) and lat_l > 0 and lat_c > 0:
+        ratio = max(lat_l, lat_c) / min(lat_l, lat_c)
+        if lat_c > lat_l:
+            latency = "Cloud Gemini has higher recorded latency per real inference."
+        elif lat_l > lat_c:
+            latency = "Local Qwen has higher recorded latency per real inference."
+        else:
+            latency = "Real-inference latency is effectively tied."
+    else:
+        latency = "Latency comparison needs real inference calls on both paths."
+
+    if ratio and known:
+        n_local = int(local.get("latency_n", 0))
+        n_cloud = int(cloud.get("latency_n", 0))
+        headline = (
+            f"{lead} Real-call sample: {n_local} local / {n_cloud} cloud. "
+            "Directional, not a benchmark."
+        )
+    else:
+        headline = f"{lead} {latency}"
+
+    # Lead with the routed share; the latency ratio stays contextual, never the hero.
+    if known:
+        if lreq >= creq:
+            stat = f"{share:.0f}%"
+            stat_sub = f"of {known:,} logged requests stayed local"
+        else:
+            stat = f"{100 - share:.0f}%"
+            stat_sub = f"of {known:,} logged requests went cloud by choice"
+    elif ratio:
+        stat = "N/A"
+        stat_sub = "Latency ratio withheld — pilot sample is too small."
+    else:
+        stat, stat_sub = "N/A", "No comparable model records."
+
+    return (
+        '<section class="cmp-verdict">'
+        '<div><span class="micro">The one-line read</span>'
+        f'<div class="cmp-verdict-title" role="heading" aria-level="3">{html.escape(headline)}</div>'
+        '</div>'
+        '<div class="cmp-verdict-side">'
+        f'<b>{html.escape(stat)}</b><span>{html.escape(stat_sub)}</span>'
+        '</div></section>'
+    )
+
+def model_diff_table_html(groups: dict[str, dict]) -> str:
+    """All recorded metrics in a scannable table with a direction column."""
+    local, cloud = groups.get(LOCAL, {}), groups.get(CLOUD, {})
+    parts = [
+        '<div class="cmp-table-wrap" tabindex="0" role="region" '
+        'aria-label="Local Qwen and Cloud Gemini comparison">',
+        '<table class="cmp-table"><thead><tr>'
+        '<th scope="col">Metric</th><th scope="col">Local Qwen</th>'
+        '<th scope="col">Difference</th><th scope="col">Cloud Gemini</th>'
+        '</tr></thead><tbody>',
+    ]
+    for group_label, rows in DIFF_GROUPS:
+        parts.append(
+            f'<tr class="cmp-group"><th colspan="4">{html.escape(group_label)}</th></tr>'
+        )
+        for label, key, fmt, better, subtitle in rows:
+            lv, cv = local.get(key, np.nan), cloud.get(key, np.nan)
+            values = [abs(float(v)) for v in (lv, cv) if not pd.isna(v)]
+            peak = max(values) if values else 0.0
+            parts.append(
+                '<tr>'
+                f'<td class="cmp-metric"><b>{html.escape(label)}</b>'
+                f'<small>{html.escape(subtitle)}</small></td>'
+                + _diff_value_cell(lv, fmt, "local", peak)
+                + f'<td class="cmp-diff">{_diff_badge(key, lv, cv, fmt, better)}</td>'
+                + _diff_value_cell(cv, fmt, "cloud", peak)
+                + '</tr>'
+            )
+    parts.append('</tbody></table></div>')
+    parts.append(
+        '<p class="cmp-note">Bars are relative to the larger value in each row. '
+        'N/A uses a hatched fill and explicit text so an unmeasured value is never read as zero.</p>'
+    )
+    return "".join(parts)
 
 SHORT_SPAN = pd.Timedelta(days=2)
-
 
 def _short_span(df: pd.DataFrame, col: str = "ts") -> bool:
     t = df[col]
     span = (t.max() - t.min()) if t.notna().any() else pd.Timedelta(0)
     return bool(span <= SHORT_SPAN)
 
-
 def time_bucket(df: pd.DataFrame, col: str = "ts") -> pd.Series:
     """Hourly buckets for short spans, daily for longer ones."""
     return df[col].dt.floor("60min" if _short_span(df, col) else "D")
-
 
 def latest_label(df: pd.DataFrame) -> str:
     """Human-readable newest timestamp, or N/A when no readable timestamp exists."""
     latest = df["ts"].max() if len(df) and "ts" in df else pd.NaT
     return latest.strftime("%Y-%m-%d %H:%M") if pd.notna(latest) else "N/A"
-
 
 def local_share(df: pd.DataFrame) -> tuple[int, int, int]:
     """Counts of local, cloud and known routed requests; missing tiers stay uncounted."""
@@ -1157,7 +559,6 @@ def local_share(df: pd.DataFrame) -> tuple[int, int, int]:
     cloud = int((df["tier"] == CLOUD).sum())
     return local, cloud, local + cloud
 
-
 # --------------------------------------------------------------------------- #
 # UI building blocks
 # --------------------------------------------------------------------------- #
@@ -1166,8 +567,17 @@ def show_chart(fig: go.Figure, alt: str | None = None) -> None:
     """Render a chart with an accessible name derived from its title when possible."""
     title = getattr(fig.layout.title, "text", None)
     description = alt or (str(title) if title else "Data visualization")
-    st.plotly_chart(fig, width="stretch", config={"displaylogo": False}, alt=description)
-
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        config={
+            "displaylogo": False,
+            "displayModeBar": False,
+            "scrollZoom": False,
+            "doubleClick": False,
+        },
+        alt=description,
+    )
 
 def show_table(
     data: pd.DataFrame,
@@ -1175,17 +585,19 @@ def show_table(
     height: int | None = None,
     alt: str = "Data table",
 ) -> None:
-    kwargs = {"hide_index": hide_index, "alt": alt}
+    kwargs = {
+        "hide_index": hide_index,
+        "alt": alt,
+        "column_config": {c: st.column_config.Column(disabled=True) for c in data.columns},
+    }
     if height:
         kwargs["height"] = height
     st.dataframe(data, width="stretch", **kwargs)
-
 
 def download_csv(frame: pd.DataFrame, filename: str, label: str) -> None:
     """Export a CSV with spreadsheet formulas neutralised."""
     payload = csv_safe(frame).to_csv(index=False).encode("utf-8")
     st.download_button(label, payload, filename, "text/csv")
-
 
 def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go.Figure:
     """Apply one restrained chart theme: sparse guides, soft fills, refined marks."""
@@ -1193,22 +605,22 @@ def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go
         template="plotly_white",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(family="Fira Sans, sans-serif", color=C["secondary"], size=14),
+        font=dict(family="Instrument Sans, sans-serif", color=C["secondary"], size=14),
         height=height,
         margin=dict(l=20, r=20, t=54 if title else 24, b=28),
         bargap=0.28,
         legend=dict(orientation="h", y=-0.18, x=0, xanchor="left", title=None,
                     bgcolor="rgba(0,0,0,0)", itemsizing="constant",
                     font=dict(size=11, color=C["secondary"])),
-        title=dict(text=title, font=dict(size=17, color=C["text"], family="Fira Sans, sans-serif"),
+        title=dict(text=title, font=dict(size=17, color=C["text"], family="Instrument Sans, sans-serif"),
                    x=0.01, xanchor="left") if title else None,
         colorway=CHART_COLORS,
         hoverlabel=dict(bgcolor=C["panel"], font_color=C["text"], align="left",
                         bordercolor=C["line"],
-                        font=dict(family="Fira Code, monospace", size=11)),
+                        font=dict(family="JetBrains Mono, monospace", size=11)),
     )
-    axis_font = dict(family="Fira Code, monospace", size=11, color=C["secondary"])
-    axis_title_font = dict(family="Fira Sans, sans-serif", size=12, color=C["secondary"])
+    axis_font = dict(family="JetBrains Mono, monospace", size=11, color=C["secondary"])
+    axis_title_font = dict(family="Instrument Sans, sans-serif", size=12, color=C["secondary"])
     fig.update_xaxes(gridcolor=C["line"], gridwidth=1, griddash="dot", zeroline=False, showline=True,
                      linecolor=C["line"], tickcolor=C["line"], tickfont=axis_font,
                      title_font=axis_title_font)
@@ -1221,7 +633,7 @@ def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go
             trace.marker.cornerradius = "0 2 2 0" if trace.orientation == "h" else "2 2 0 0"
             trace.marker.line.width = 0
             if trace.text is not None:
-                trace.textfont.family = "Fira Code, monospace"
+                trace.textfont.family = "JetBrains Mono, monospace"
                 trace.textfont.size = 11
                 trace.textfont.color = C["text"]
         elif isinstance(trace, go.Scatter):
@@ -1258,16 +670,14 @@ def style_fig(fig: go.Figure, height: int = 360, title: str | None = None) -> go
             trace.marker.opacity = 0.75
             trace.marker.line.width = 0
         elif isinstance(trace, go.Sankey):
-            trace.textfont.family = "Fira Code, monospace"
+            trace.textfont.family = "JetBrains Mono, monospace"
             trace.textfont.size = 11
             trace.textfont.color = C["text"]
             trace.node.line.color = C["panel"]
             trace.node.line.width = 1
     return fig
 
-
 style_fig = sf.dark_charts(style_fig)
-
 
 def kpi(label: str, value: str, sub: str = "", accent: str = "green", delta: str = "") -> str:
     na_cls = " na" if value == "N/A" else ""
@@ -1279,27 +689,37 @@ def kpi(label: str, value: str, sub: str = "", accent: str = "green", delta: str
         f'<div class="kpi-value{na_cls}">{value}</div>{sub_html}{delta_html}</div>'
     )
 
-
 def kpi_row(cards: list[str]) -> None:
     st.markdown('<div class="kpis">' + "".join(cards) + "</div>", unsafe_allow_html=True)
-
 
 def section(title: str, subtitle: str = "") -> None:
     sub = f"<p>{subtitle}</p>" if subtitle else ""
     st.markdown(f'<div class="sec"><h2>{title}</h2>{sub}</div>', unsafe_allow_html=True)
 
-
 def note(text: str, kind: str = "") -> None:
+    """Plain-text note; content is escaped so untrusted input is safe."""
     role = "alert" if kind == "bad" else "status"
-    st.markdown(f'<div class="note {kind}" role="{role}">{text}</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="note {kind}" role="{role}">{html.escape(text)}</div>',
+        unsafe_allow_html=True,
+    )
 
+
+def note_html(html_text: str, kind: str = "") -> None:
+    """Trusted-HTML note; caller is responsible for escaping dynamic content."""
+    role = "alert" if kind == "bad" else "status"
+    st.markdown(
+        f'<div class="note {kind}" role="{role}">{html_text}</div>',
+        unsafe_allow_html=True,
+    )
 
 def methodology_note() -> None:
-    """Keep measurement caveats available without crowding the default view."""
-    with st.expander("How to read these numbers", icon=":material/info:", expanded=False):
-        for item in METHODOLOGY:
-            st.markdown(f"- {item}")
-
+    """One visible caveat line; no hidden expander."""
+    st.caption(
+        "Methodology · NVML-sampled GPU energy is an upper bound · cloud energy is not "
+        "measured (external estimate shown separately) · completed real calls only · "
+        "pilot sample, not a benchmark."
+    )
 
 def empty_state(message: str) -> None:
     st.markdown(
@@ -1310,122 +730,12 @@ def empty_state(message: str) -> None:
         unsafe_allow_html=True,
     )
 
-
-def hero(df: pd.DataFrame) -> None:
-    """Data-only landing workspace: lead metrics, real CSS bars, routing split, flow."""
-    n_rows = len(df)
-    latest_txt = latest_label(df)
-    local, cloud, known = local_share(df)
-    local_pct = local / known * 100 if known else np.nan
-    cloud_pct = cloud / known * 100 if known else np.nan
-    other_pct = 100 - local_pct - cloud_pct if known and pd.notna(local_pct) else np.nan
-    measured = int(df["energy_wh"].notna().sum())
-    energy = df["energy_wh"].sum(min_count=1)
-
-    buckets = None
-    bucket_fmt = "%a %d"
-    if n_rows and df["ts"].notna().any():
-        d = df.dropna(subset=["ts"]).copy()
-        bucket_fmt = "%H:%M" if _short_span(d) else "%a %d"
-        d["bucket"] = time_bucket(d)
-        buckets = (d.groupby(["bucket", "tier"]).size()
-                    .unstack(fill_value=0)
-                    .reindex(columns=[LOCAL, CLOUD], fill_value=0)
-                    .tail(14))
-
-    bars_html = ""
-    axis = ["", "", ""]
-    if buckets is not None and not buckets.empty:
-        peak = float(buckets.sum(axis=1).max()) if len(buckets) else 0.0
-        for _, row in buckets.iterrows():
-            local_v, cloud_v = float(row.get(LOCAL, 0)), float(row.get(CLOUD, 0))
-            local_h = local_v / peak * 100 if peak else 0.0
-            cloud_h = cloud_v / peak * 100 if peak else 0.0
-            bars_html += (
-                f'<span class="bar local" style="height:{local_h:.1f}%"></span>'
-                f'<span class="bar cloud" style="height:{cloud_h:.1f}%"></span>'
-            )
-        labels = [ts.strftime(bucket_fmt) for ts in buckets.index]
-        axis = [labels[0], labels[len(labels) // 2], labels[-1]]
-    else:
-        bars_html = '<span class="bar" style="height:0"></span>'
-
-    def width(v: float) -> float:
-        return 0.0 if pd.isna(v) else float(v)
-
-    split_rows = [
-        ("LOCAL", f_pct(local_pct), width(local_pct), "var(--moss)"),
-        ("CLOUD", f_pct(cloud_pct), width(cloud_pct), "var(--lavender)"),
-        ("OTHER", f_pct(other_pct), width(other_pct), "var(--moss)"),
-    ]
-    split_html = "".join(
-        f'<div class="split-row"><span>{label}</span>'
-        f'<div class="split-track"><i style="width:{w:.1f}%;background:{color}"></i></div>'
-        f'<b>{value}</b></div>'
-        for label, value, w, color in split_rows
-    )
-
-    classified = int((df["complexity_n"] != "Unknown").sum()) if n_rows else 0
-    routed = int(df["tier"].isin([LOCAL, CLOUD]).sum()) if n_rows else 0
-    completed = int(df["status_n"].isin(SUCCESS_STATUSES).sum()) if n_rows else 0
-    steps = [
-        ("Received", n_rows, "var(--ink)"),
-        ("Classified", classified, "var(--mist)"),
-        ("Routed", routed, "var(--lavender)"),
-        ("Completed", completed, "var(--moss)"),
-    ]
-    flow_html = "".join(
-        f'<div class="flow-step"><span class="dot" style="background:{color}"></span>'
-        f'<span>{html.escape(label)}</span><b>{value:,}</b></div>'
-        for label, value, color in steps
-    )
-
-    st.html(
-        '<div class="hero">'
-        '<div class="primary">'
-        '<div class="lead-row">'
-        '<div class="lead primary-cell"><div class="lead-label">Total requests</div>'
-        f'<div class="lead-value">{n_rows:,} <small>rows</small></div>'
-        f'<div class="lead-sub">latest batch &middot; {html.escape(latest_txt)}</div></div>'
-        '<div class="lead"><div class="lead-label">Local inference</div>'
-        f'<div class="lead-value">{html.escape(f_pct(local_pct))}</div>'
-        f'<div class="lead-sub">{local:,} on Qwen</div></div>'
-        '<div class="lead"><div class="lead-label">Measured GPU energy</div>'
-        f'<div class="lead-value">{html.escape(f_sig(energy, " Wh"))}</div>'
-        f'<div class="lead-sub">{measured:,} measurements</div></div>'
-        '</div>'
-        '<section class="panel chart-panel">'
-        '<div class="panel-head"><div><div class="eyebrow">01 / signal over time</div>'
-        '<h2 class="panel-title">Requests by model, <em>over time</em></h2></div>'
-        f'<div class="panel-note">{html.escape("hourly" if bucket_fmt == "%H:%M" else "daily")} buckets &middot; latest {len(buckets) if buckets is not None else 0}</div></div>'
-        '<div class="chart-grid" role="img" aria-label="Stacked request counts by local and cloud model over recent time buckets">'
-        '<span class="gridline g1" aria-hidden="true"></span>'
-        '<span class="gridline g2" aria-hidden="true"></span>'
-        '<span class="gridline g3" aria-hidden="true"></span>'
-        f'<div class="bars">{bars_html}</div></div>'
-        f'<div class="chart-axis"><span>{html.escape(axis[0])}</span>'
-        f'<span>{html.escape(axis[1])}</span><span>{html.escape(axis[2])}</span></div>'
-        '<div class="legend"><span><i style="background:var(--moss)"></i>Local Qwen</span>'
-        '<span><i style="background:var(--lavender)"></i>Cloud Gemini</span></div>'
-        '</section></div>'
-        '<aside class="side">'
-        '<section class="dark-panel"><div class="eyebrow">Routing split / all requests</div>'
-        f'<div class="dark-value">{html.escape(f_pct(local_pct))}<small> local</small></div>'
-        f'<div class="dark-copy">{local:,} of {known:,} routed requests served locally. '
-        f'Cloud decisions: {cloud:,}.</div>'
-        f'<div class="split">{split_html}</div></section>'
-        '<section class="panel flow-panel"><div class="eyebrow">Request journey</div>'
-        f'<div style="margin-top:10px">{flow_html}</div></section>'
-        '</aside></div>'
-    )
-
-
 def page_header(title: str, subtitle: str) -> None:
     nav = st.session_state.get("nav_page", PAGES[0])
     idx = PAGES.index(nav) + 1
     slug = PAGE_SLUGS.get(nav, "")
-    # Command center embeds the Playground; the other six views are read-only.
-    meta = "interactive · live" if nav == PAGES[0] else "read-only · local"
+    # Judge mode and Command center embed the Playground; the rest are read-only.
+    meta = "interactive · snapshot" if nav in ("Judge mode", "Command center") else "read-only · local"
     st.markdown(
         f'<div class="page-head">'
         f'<div class="page-eyebrow"><b>{idx:02d}</b><i></i><span>{html.escape(slug)}</span></div>'
@@ -1434,7 +744,6 @@ def page_header(title: str, subtitle: str) -> None:
         f'<p>{html.escape(subtitle)}</p></div>',
         unsafe_allow_html=True,
     )
-
 
 @st.cache_data(ttl=15, show_spinner=False)
 def _worker_health() -> dict:
@@ -1453,12 +762,13 @@ def _worker_health() -> dict:
         return {"state": "offline", "model": "N/A", "co2e": False}
     if str(data.get("status") or "").lower() != "online":
         return {"state": "offline", "model": "N/A", "co2e": False}
+    worker_grid = data.get("grid") if isinstance(data.get("grid"), dict) else {}
     return {
         "state": "online",
         "model": str(data.get("model") or "N/A"),
         "co2e": bool(data.get("co2e_intensity_configured")),
+        "grid": worker_grid,
     }
-
 
 def _gemini_daily_cap() -> int:
     """Optional daily cloud-run ceiling; 0 means no cap is configured."""
@@ -1468,7 +778,6 @@ def _gemini_daily_cap() -> int:
     except ValueError:
         return 0
 
-
 def _gemini_usage() -> int | None:
     """Persisted runs reserved today. None means the guardrail cannot be verified."""
     try:
@@ -1477,7 +786,6 @@ def _gemini_usage() -> int | None:
         logging.exception("Gemini usage counter could not be read")
         return None
 
-
 def _gemini_remaining() -> int | None:
     """Remaining cloud runs today, or None when no cap is configured or verifiable."""
     cap = _gemini_daily_cap()
@@ -1485,7 +793,6 @@ def _gemini_remaining() -> int | None:
         return None
     used = _gemini_usage()
     return None if used is None else max(0, cap - used)
-
 
 def _gemini_allowed() -> tuple[bool, str]:
     cap = _gemini_daily_cap()
@@ -1501,9 +808,8 @@ def _gemini_allowed() -> tuple[bool, str]:
         "Raise CARBON_CASCADE_GEMINI_MAX_RUNS_PER_DAY to allow more."
     )
 
-
 def system_status() -> None:
-    """Show the facts a judge needs before pressing Run."""
+    """Compact status rail: the facts a judge needs before pressing Run."""
     health = _worker_health()
     dot = {
         "online": "",
@@ -1516,11 +822,11 @@ def system_status() -> None:
         "unconfigured": "Not configured",
     }[health["state"]]
 
-    factor = str(get_setting("CARBON_CASCADE_GRID_INTENSITY", use_secrets=False) or "").strip()
-    try:
-        factor_txt = f"{float(factor):g} g/kWh" if factor and health["co2e"] else "N/A"
-    except ValueError:
-        factor_txt = "N/A"
+    reading = grid.get_grid()
+    grid_txt = reading.display
+    grid_tag = f"{reading.label} · {reading.zone}"
+    if reading.value is None:
+        grid_tag = "not configured"
     cache_stats = prompt_cache.stats()
     cache_txt = (
         f"Encrypted · {cache_stats['hits']:,} hits" if cache_stats["enabled"] else "Disabled"
@@ -1530,41 +836,30 @@ def system_status() -> None:
         remaining = _gemini_remaining()
         gemini_txt += f" · {remaining} left" if remaining is not None else " · cap unavailable"
     items = [
-        ("Local worker", f'<i class="status-dot{dot}"></i>{label}'),
+        ("Status", f'<i class="status-dot{dot}"></i>{label}'),
         ("Model", html.escape(health["model"])),
-        ("CO₂e factor", factor_txt),
         ("Prompt cache", html.escape(cache_txt)),
         ("Gemini", html.escape(gemini_txt)),
         ("Storage", html.escape("Encrypted" if data_protection.secret() else "Plaintext")),
+        (
+            "Grid",
+            f'{html.escape(grid_txt)} '
+            f'<em class="status-tag{" is-live" if reading.live else ""}">'
+            f'{html.escape(grid_tag)}</em>',
+        ),
     ]
     cells = "".join(
-        f'<div class="status-item"><span>{html.escape(name)}</span><b>{value}</b></div>'
+        f'<span class="status-item"><span>{html.escape(name)}</span><b>{value}</b></span>'
         for name, value in items
     )
-    st.html(f'<div class="status-grid" aria-label="Live system status">{cells}</div>')
-    st.caption(
-        "CO₂e factor is an assumption set by CARBON_CASCADE_GRID_INTENSITY and stored "
-        "with each row; it is not a direct measurement."
-    )
-
-
-def judge_path() -> None:
-    """A short, honest path through the app for first-time visitors and judges."""
     st.html(
-        '<div class="judge-card">'
-        '<div class="judge-copy"><div class="eyebrow">60-second demo</div>'
-        '<h2>One prompt. One real measurement.</h2>'
-        '<p>Run the Playground below in Local Qwen mode, then check the recorded '
-        'provider, GPU energy, CO₂e and grid factor. Cloud Gemini stays optional.</p>'
-        '</div>'
-        '<div class="judge-steps">'
-        '<div class="judge-step"><i>01</i><span>Choose Local Qwen and enter a question.</span></div>'
-        '<div class="judge-step"><i>02</i><span>Click <b>Run my prompt</b>.</span></div>'
-        '<div class="judge-step"><i>03</i><span>Open Benchmark analysis for median, '
-        'p95 and sample size.</span></div>'
-        '</div></div>'
+        '<div class="status-bar" role="status" aria-label="Live system status">'
+        f'<div class="status-inner">{cells}</div>'
+        f'<p class="status-note">{html.escape(reading.note)} '
+        'Live values are fetched from the configured grid provider and cached; when no '
+        'feed is reachable the app falls back to CARBON_CASCADE_GRID_INTENSITY and labels '
+        'it STATIC.</p></div>'
     )
-
 
 def footer() -> None:
     st.markdown(
@@ -1572,7 +867,7 @@ def footer() -> None:
         '<div class="foot-brand">'
         '<span class="foot-mark">CC</span>'
         '<div><b>CARBON CASCADE</b>'
-        '<p>Carbon-aware AI inference routing. Local-first, Gemini-aware; cloud calls are optional.</p>'
+        '<p>Local-first AI routing with measured GPU energy and recorded CO₂e. Cloud calls are explicit, never automatic.</p>'
         '</div></div>'
         '<nav class="foot-links" aria-label="Footer links">'
         f'<a href="{sf.utm_url(REPO_URL, "footer", attr=True)}" target="_blank" '
@@ -1587,26 +882,293 @@ def footer() -> None:
         unsafe_allow_html=True,
     )
 
-
-def bar_or_na(labels, values, title: str, fmt, colors=None, height: int = 300) -> None:
-    """Bar chart that says N/A instead of drawing zero-height bars for missing data."""
-    vals = list(values)
-    if all(pd.isna(v) for v in vals):
-        note(f"<b>{title}</b><br>N/A - no data recorded for this metric.")
-        return
-    colors = colors or CHART_COLORS[: len(vals)]
-    fig = go.Figure(
-        go.Bar(
-            x=list(labels),
-            y=[None if pd.isna(v) else v for v in vals],
-            marker_color=colors,
-            text=[fmt(v) for v in vals],
-            textposition="outside",
-            cliponaxis=False,
-        )
+def _chart_card_shell(
+    title: str,
+    subtitle: str,
+    badge: str,
+    body: str,
+    legend: str,
+    span: int,
+) -> str:
+    """Wrap chart markup in the reference card frame."""
+    return (
+        f'<article class="chart-card span-{int(span)}">'
+        '<div class="chart-head"><div>'
+        f'<div class="card-title" role="heading" aria-level="3">{html.escape(title)}</div>'
+        f'<p>{html.escape(subtitle)}</p></div>'
+        f'<span class="chart-badge">{html.escape(badge)}</span></div>'
+        f'{body}{legend}'
+        '</article>'
     )
-    show_chart(style_fig(fig, height, title), alt=title)
 
+def _benchmark_short_label(name: str) -> str:
+    """Keep two comparison bars readable on the shared x-axis."""
+    text = str(name)
+    lowered = text.lower()
+    if "baseline" in lowered:
+        return "Baseline"
+    if "cascade" in lowered:
+        return "Cascade"
+    return text[:12]
+
+def _benchmark_axis(v: float, percent: bool = False) -> str:
+    """Compact y-axis labels for latency, percentages and tiny Wh values."""
+    if pd.isna(v):
+        return "N/A"
+    value = float(v)
+    if abs(value) >= 1000:
+        label = f"{value / 1000:.1f}k".replace(".0k", "k")
+    elif abs(value) >= 100:
+        label = f"{value:,.0f}"
+    elif abs(value) >= 10:
+        label = f"{value:,.0f}" if value.is_integer() else f"{value:,.1f}"
+    else:
+        label = f"{value:.4g}"
+    return label + ("%" if percent else "")
+
+def _chart_scale(
+    peak: float, *, integer: bool = False, percent: bool = False
+) -> tuple[float, list[float]]:
+    """Return a usable scale and five axis ticks for a bar card."""
+    scale = 100.0 if percent and peak <= 0 else (1.0 if peak <= 0 else float(peak))
+    ticks = [scale, scale * 0.75, scale * 0.5, scale * 0.25, 0.0]
+    if integer:
+        ticks = [float(round(tick)) for tick in ticks]
+    return scale, ticks
+
+def benchmark_bar_card(
+    labels,
+    values,
+    title: str,
+    subtitle: str,
+    fmt,
+    badge: str = "All time",
+    hint: str = "",
+    span: int = 4,
+    bar_classes: list[str] | None = None,
+) -> str:
+    """Return a Command-center-style SVG bar card for benchmark comparisons."""
+    names = [str(name) for name in labels]
+    vals = list(values)
+    valid = [float(v) for v in vals if not pd.isna(v)]
+    percent = "%" in title
+    integer = percent or "requests" in title.lower()
+    peak, ticks = _chart_scale(
+        max(valid) if valid else 0.0, integer=integer, percent=percent
+    )
+
+    chart_l, chart_r, chart_b, chart_t = 62, 406, 196, 24
+    axis_x = chart_l - 8
+    usable_w = chart_r - chart_l
+    count = max(len(names), 1)
+    gap = 40 if count == 2 else (18 if count > 1 else 0)
+    bar_w = min(52, max(24, (usable_w - gap * (count - 1)) / count))
+    total_w = bar_w * count + gap * (count - 1)
+    start_x = chart_l + (usable_w - total_w) / 2
+
+    def bar_class(index: int) -> str:
+        if bar_classes:
+            return bar_classes[index % len(bar_classes)]
+        return "bar-cascade" if count == 1 else (
+            "bar-baseline" if index == 0 else "bar-cascade"
+        )
+
+    tick_y = (24, 67, 110, 153, 196)
+    y_svg = "".join(
+        f'<text x="{axis_x}" y="{y}">{html.escape(_benchmark_axis(tick, percent))}</text>'
+        for tick, y in zip(ticks, tick_y, strict=True)
+    )
+
+    bars: list[str] = []
+    x_labels: list[str] = []
+    aria_parts: list[str] = []
+    for index, (name, raw) in enumerate(zip(names, vals, strict=True)):
+        cx = start_x + index * (bar_w + gap) + bar_w / 2
+        x_labels.append(
+            f'<text x="{cx:.1f}" y="222">{html.escape(_benchmark_short_label(name))}</text>'
+        )
+        if pd.isna(raw):
+            bars.append(
+                f'<text class="bar-total na" x="{cx:.1f}" y="188" '
+                'text-anchor="middle">N/A</text>'
+            )
+            aria_parts.append(f"{name} N/A")
+            continue
+        value = max(0.0, min(float(raw), peak))
+        height = (value / peak) * (chart_b - chart_t)
+        y = chart_b - height
+        shown = html.escape(fmt(float(raw)))
+        tooltip = html.escape(f"{name} - {fmt(float(raw))}")
+        css_class = bar_class(index)
+        bars.append(
+            f'<rect class="{css_class}" x="{start_x + index * (bar_w + gap):.1f}" '
+            f'y="{y:.1f}" width="{bar_w:.1f}" height="{height:.1f}" rx="4">'
+            f'<title>{tooltip}</title></rect>'
+            f'<text class="bar-total" x="{cx:.1f}" y="{max(14, y - 8):.1f}" '
+            f'text-anchor="middle">{shown}</text>'
+        )
+        aria_parts.append(f"{name} {fmt(float(raw))}")
+
+    if not valid:
+        body = '<p class="benchmark-na">N/A &mdash; no data recorded for this metric.</p>'
+        legend = ""
+    else:
+        svg = (
+            f'<svg class="chart-svg" viewBox="0 0 420 250" role="img" '
+            f'aria-label="{html.escape(title + ": " + ", ".join(aria_parts))}">'
+            '<g class="grid-line">'
+            f'<line x1="{chart_l}" y1="24" x2="{chart_r}" y2="24"/>'
+            f'<line x1="{chart_l}" y1="67" x2="{chart_r}" y2="67"/>'
+            f'<line x1="{chart_l}" y1="110" x2="{chart_r}" y2="110"/>'
+            f'<line x1="{chart_l}" y1="153" x2="{chart_r}" y2="153"/>'
+            '</g>'
+            f'<line x1="{chart_l}" y1="196" x2="{chart_r}" y2="196" class="baseline"/>'
+            f'<g class="axis-text" text-anchor="end">{y_svg}</g>'
+            + "".join(bars) +
+            f'<g class="axis-text" text-anchor="middle">{"".join(x_labels)}</g>'
+            '</svg>'
+        )
+        body = svg
+        legend_items = []
+        for index, name in enumerate(names):
+            css_class = bar_class(index)
+            legend_items.append(
+                f'<span><i class="{css_class}"></i>{html.escape(name)}</span>'
+            )
+        if hint:
+            legend_items.append(
+                f'<span class="legend-total">{html.escape(hint)}</span>'
+            )
+        legend = f'<div class="legend">{"".join(legend_items)}</div>'
+
+    return _chart_card_shell(title, subtitle, badge, body, legend, span)
+
+def grouped_bar_card(
+    labels,
+    series,
+    title: str,
+    subtitle: str,
+    fmt,
+    badge: str = "All time",
+    hint: str = "",
+    span: int = 6,
+    stacked: bool = False,
+) -> str:
+    """Vertical grouped or stacked bars in the shared chart-card frame."""
+    names = [str(name) for name in labels]
+    rows = [(str(sname), list(vals), css) for sname, vals, css in series]
+    all_values = [float(v) for _, vals, _ in rows for v in vals if not pd.isna(v)]
+    if stacked:
+        totals = [
+            sum(float(vals[i]) for _, vals, _ in rows
+                if i < len(vals) and not pd.isna(vals[i]))
+            for i in range(len(names))
+        ]
+        raw_peak = max(totals or [0.0])
+    else:
+        raw_peak = max(all_values or [0.0])
+    percent = "%" in title
+    peak, ticks = _chart_scale(raw_peak, integer=True, percent=percent)
+
+    chart_l, chart_r, chart_b, chart_t = 62, 406, 196, 24
+    axis_x = chart_l - 8
+    usable_w = chart_r - chart_l
+    count = max(len(names), 1)
+    slot_w = usable_w / count
+    series_n = max(len(rows), 1)
+    inner_gap = 4
+    bar_w = (
+        min(52, max(24, slot_w * 0.6)) if stacked
+        else min(26, max(10, (slot_w - inner_gap * (series_n - 1)) / series_n))
+    )
+
+    tick_y = (24, 67, 110, 153, 196)
+    y_svg = "".join(
+        f'<text x="{axis_x}" y="{y}">{html.escape(_benchmark_axis(tick, percent))}</text>'
+        for tick, y in zip(ticks, tick_y, strict=True)
+    )
+
+    bars: list[str] = []
+    x_labels: list[str] = []
+    aria_parts: list[str] = []
+    for index, name in enumerate(names):
+        center = chart_l + slot_w * (index + 0.5)
+        x_labels.append(
+            f'<text x="{center:.1f}" y="222">{html.escape(_benchmark_short_label(name))}</text>'
+        )
+        if stacked:
+            cumulative = 0.0
+            total = 0.0
+            for sname, vals, css in rows:
+                raw = vals[index] if index < len(vals) else np.nan
+                if pd.isna(raw):
+                    continue
+                value = float(raw)
+                total += value
+                height = (max(0.0, min(value, peak)) / peak) * (chart_b - chart_t)
+                y = chart_b - cumulative - height
+                tooltip = html.escape(f"{name} - {sname}: {fmt(value)}")
+                bars.append(
+                    f'<rect class="{css}" x="{center - bar_w / 2:.1f}" y="{y:.1f}" '
+                    f'width="{bar_w:.1f}" height="{height:.1f}" rx="3">'
+                    f'<title>{tooltip}</title></rect>'
+                )
+                cumulative += height
+            if total:
+                bars.append(
+                    f'<text class="bar-total" x="{center:.1f}" '
+                    f'y="{max(14, chart_b - cumulative - 8):.1f}" text-anchor="middle">'
+                    f'{html.escape(fmt(total))}</text>'
+                )
+                aria_parts.append(f"{name} total {fmt(total)}")
+        else:
+            group_w = series_n * bar_w + inner_gap * (series_n - 1)
+            for s_index, (sname, vals, css) in enumerate(rows):
+                raw = vals[index] if index < len(vals) else np.nan
+                if pd.isna(raw):
+                    continue
+                value = float(raw)
+                height = (max(0.0, min(value, peak)) / peak) * (chart_b - chart_t)
+                x = center - group_w / 2 + s_index * (bar_w + inner_gap)
+                y = chart_b - height
+                tooltip = html.escape(f"{name} - {sname}: {fmt(value)}")
+                bars.append(
+                    f'<rect class="{css}" x="{x:.1f}" y="{y:.1f}" '
+                    f'width="{bar_w:.1f}" height="{height:.1f}" rx="3">'
+                    f'<title>{tooltip}</title></rect>'
+                    f'<text class="bar-total" x="{x + bar_w / 2:.1f}" '
+                    f'y="{max(14, y - 8):.1f}" text-anchor="middle">'
+                    f'{html.escape(fmt(value))}</text>'
+                )
+                aria_parts.append(f"{name} {sname} {fmt(value)}")
+
+    if not all_values:
+        body = '<p class="benchmark-na">N/A &mdash; no data recorded for this metric.</p>'
+    else:
+        body = (
+            f'<svg class="chart-svg" viewBox="0 0 420 250" role="img" '
+            f'aria-label="{html.escape(title + ": " + ", ".join(aria_parts))}">'
+            '<g class="grid-line">'
+            f'<line x1="{chart_l}" y1="24" x2="{chart_r}" y2="24"/>'
+            f'<line x1="{chart_l}" y1="67" x2="{chart_r}" y2="67"/>'
+            f'<line x1="{chart_l}" y1="110" x2="{chart_r}" y2="110"/>'
+            f'<line x1="{chart_l}" y1="153" x2="{chart_r}" y2="153"/>'
+            '</g>'
+            f'<line x1="{chart_l}" y1="196" x2="{chart_r}" y2="196" class="baseline"/>'
+            f'<g class="axis-text" text-anchor="end">{y_svg}</g>'
+            + "".join(bars) +
+            f'<g class="axis-text" text-anchor="middle">{"".join(x_labels)}</g>'
+            '</svg>'
+        )
+
+    legend_items = [
+        f'<span><i class="{css}"></i>{html.escape(sname)}</span>'
+        for sname, _, css in rows
+    ]
+    if hint:
+        legend_items.append(f'<span class="legend-total">{html.escape(hint)}</span>')
+    legend = f'<div class="legend">{"".join(legend_items)}</div>'
+    return _chart_card_shell(title, subtitle, badge, body, legend, span)
 
 # --------------------------------------------------------------------------- #
 # Pages
@@ -1616,77 +1178,93 @@ PLAYGROUND_MAX_PROMPT = 4000
 PLAYGROUND_MAX_RUNS = 10
 PLAYGROUND_WINDOW = 600
 PLAYGROUND_MIN_INTERVAL = 2.0
+AB_CLOUD_TIMEOUT_SECONDS = 45.0
+AB_SUCCESS_STATUSES = {"completed", "success", "ok"}
 
-
-def _playground_allowed() -> tuple[bool, str]:
+def _playground_allowed(count: int = 1) -> tuple[bool, str]:
     """Session-level rate limit for model calls (protects API spend)."""
     now = time.time()
     runs = [t for t in st.session_state.get("playground_runs", []) if now - t < PLAYGROUND_WINDOW]
     st.session_state["playground_runs"] = runs
     if runs and now - runs[-1] < PLAYGROUND_MIN_INTERVAL:
         return False, "Please wait a couple of seconds before running another prompt."
-    if len(runs) >= PLAYGROUND_MAX_RUNS:
-        return False, "You have reached the limit of 10 runs per 10 minutes. Try again later."
+    if len(runs) + max(1, count) > PLAYGROUND_MAX_RUNS:
+        return False, f"This demo allows {PLAYGROUND_MAX_RUNS} model calls per 10 minutes. Try again later."
     return True, ""
-
 
 def _finalize_manual_run(prompt: str, result: dict, routing_reason: str, *, fallback: bool = False) -> dict:
     """Shared quality check, classification and logging for manual Playground modes."""
     from evaluator import check_quality
-    from router import classify_prompt, log_result
+    from router import _carbon_signal, classify_prompt, log_result
 
     passed, quality_reason = check_quality(prompt, result.get("answer", ""))
+    reading = grid.get_grid()
+    grid_intensity = result.get("grid_intensity")
+    if grid_intensity is None and result.get("provider", "").lower().find("gemini") < 0:
+        # Local/demo runs without a worker-reported factor fall back to the current reading.
+        grid_intensity = reading.value
+    source = result.get("grid_source") or (reading.source if grid_intensity is not None else None)
+    zone = result.get("grid_zone") or reading.zone
+    label = f"{reading.label} · {reading.provider} · {zone}" if grid_intensity is not None else None
+    carbon_aware, carbon_signal = _carbon_signal(grid_intensity, label)
+    full_reason = f"{routing_reason} {carbon_signal}"
     result.update({
         "complexity": classify_prompt(prompt),
         "escalated": False,
         "quality_check": "Pass" if passed else "Fail",
-        "routing_reason": routing_reason,
+        "routing_reason": full_reason,
         "request_status": "completed_with_fallback" if fallback else "completed",
         "error_message": "Local worker unavailable; see server log." if fallback else None,
         "quality_reason": quality_reason,
+        "grid_intensity": grid_intensity,
+        "grid_source": source,
+        "grid_zone": zone,
+        "carbon_aware": carbon_aware,
     })
     return log_result(result, prompt)
 
-
 def _cached_playground_result(prompt: str, mode: str) -> dict | None:
     """Return a logged cache-hit result, or None when no cached answer exists."""
+    from router import _carbon_signal, log_result
     cached = prompt_cache.get(prompt, mode)
     if cached is None:
         return None
+    reading = grid.get_grid()
     result = dict(cached)
     result.update({
         "provider": "Prompt cache",
-        "latency_ms": 0.01,
+        "latency_ms": None,
         "energy_wh": None,
         "co2e_g": None,
         "measurement_method": "Exact prompt cache",
         "routing_reason": (
             "Exact prompt cache hit; original answer from "
-            f"{cached.get('provider') or 'a previous run'}."
+            f"{cached.get('provider') or 'a previous run'}. "
+            + _carbon_signal(cached.get("grid_intensity") or reading.value,
+                             f"{reading.label} · {reading.provider} · {reading.zone}")[1]
         ),
         "request_status": "cache_hit",
         "error_message": None,
+        "grid_intensity": cached.get("grid_intensity") or reading.value,
+        "grid_source": cached.get("grid_source") or reading.source,
+        "grid_zone": cached.get("grid_zone") or reading.zone,
+        "carbon_aware": True,
     })
-    from router import log_result
     return log_result(result, prompt)
-
 
 def _json_value(value):
     """JSON-safe display value; missing measurements stay an explicit N/A."""
     if value is None:
         return "N/A"
     if hasattr(value, "item"):
-        try:
+        with suppress(ValueError, TypeError):
             value = value.item()
-        except (ValueError, TypeError):
-            pass
     try:
         if pd.isna(value):
             return "N/A"
     except (TypeError, ValueError):
         pass
     return value
-
 
 def build_run_receipt(prompt: str, mode: str, result: dict) -> dict:
     """Build a privacy-safe proof of one Playground run."""
@@ -1720,13 +1298,14 @@ def build_run_receipt(prompt: str, mode: str, result: dict) -> dict:
         "energy_wh": _json_value(result.get("energy_wh")),
         "co2e_g": _json_value(result.get("co2e_g")),
         "grid_intensity": _json_value(result.get("grid_intensity")),
+        "grid_source": _json_value(result.get("grid_source")),
+        "grid_zone": _json_value(result.get("grid_zone")),
         "measurement_method": _json_value(method or None),
         "quality_check": _json_value(result.get("quality_check")),
         "quality_reason": _json_value(result.get("quality_reason")),
         "routing_reason": _json_value(result.get("routing_reason")),
         "prompt_sha256_keyed": data_protection.prompt_fingerprint(prompt),
     }
-
 
 def render_run_receipt(prompt: str, mode: str, result: dict) -> None:
     """Show and download the receipt without ever including the prompt text."""
@@ -1749,43 +1328,559 @@ def render_run_receipt(prompt: str, mode: str, result: dict) -> None:
             "No answer text is included."
         )
 
+def _is_positive(value) -> bool:
+    try:
+        return value is not None and not pd.isna(value) and float(value) > 0
+    except (TypeError, ValueError):
+        return False
 
-def page_playground(embedded: bool = False) -> None:
+def render_ab_progress(
+    local_state: str,
+    cloud_state: str,
+    local_ms: float | None = None,
+    cloud_ms: float | None = None,
+) -> str:
+    """Two-step progress line shown while the race is actually running."""
+    icons = {"queued": "·", "running": "…", "waiting": "…",
+             "done": "✓", "timeout": "!", "error": "!"}
+
+    def detail(state: str, ms: float | None, running: str, waiting: str) -> str:
+        if state == "running":
+            return running
+        if state in ("waiting", "queued"):
+            return waiting
+        if state == "done":
+            return f"{float(ms):,.0f} ms" if _is_positive(ms) else "finished"
+        if state == "timeout":
+            return f"capped at {AB_CLOUD_TIMEOUT_SECONDS:.0f}s"
+        if state == "error":
+            return "failed before a result"
+        return "pending"
+
+    def step(label: str, state: str, text: str) -> str:
+        return (
+            f'<span class="race-step is-{state}"><i aria-hidden="true">'
+            f'{icons.get(state, "·")}</i><span><b>{label}</b> · {html.escape(text)}</span></span>'
+        )
+
+    return (
+        '<div class="race-progress" role="status" aria-live="polite">'
+        + step("Local Qwen", local_state,
+               detail(local_state, local_ms, "running now", "queued"))
+        + step("Cloud Gemini", cloud_state,
+               detail(cloud_state, cloud_ms,
+                      f"waiting (max {AB_CLOUD_TIMEOUT_SECONDS:.0f}s)",
+                      "queued"))
+        + '</div>'
+    )
+
+def _ab_is_real(result: dict) -> bool:
+    """A ratio needs two real inference calls, not a demo, cache, timeout or error."""
+    status = str(result.get("request_status") or "").strip().lower()
+    provider = str(result.get("provider") or "").strip().lower()
+    return (
+        status in AB_SUCCESS_STATUSES
+        and "demo" not in provider
+        and "cache" not in provider
+        and _is_positive(result.get("latency_ms"))
+    )
+
+def _log_ab_outcome(
+    prompt: str,
+    result: dict,
+    routing_reason: str,
+    *,
+    status: str,
+    error_message: str,
+    quality: str = "N/A",
+    quality_reason: str = "",
+) -> dict:
+    """Log a timeout/error without letting the normal helper mark it completed."""
+    from router import _carbon_signal, classify_prompt, log_result
+
+    reading = grid.get_grid()
+    grid_intensity = result.get("grid_intensity")
+    if grid_intensity is None:
+        grid_intensity = reading.value
+    carbon_signal = _carbon_signal(
+        grid_intensity, f"{reading.label} · {reading.provider} · {reading.zone}"
+    )[1]
+    logged = dict(result)
+    logged.update({
+        "complexity": classify_prompt(prompt),
+        "escalated": False,
+        "quality_check": quality,
+        "quality_reason": quality_reason,
+        "routing_reason": f"{routing_reason} {carbon_signal}",
+        "request_status": status,
+        "error_message": error_message,
+        "grid_intensity": grid_intensity,
+        "grid_source": result.get("grid_source") or reading.source,
+        "grid_zone": result.get("grid_zone") or reading.zone,
+        "carbon_aware": True,
+    })
+    return log_result(logged, prompt)
+
+def _run_ab_pair(prompt: str, status=None) -> dict | None:
+    """One fresh local call and one time-capped cloud call for the same prompt."""
+    allowed, reason = _playground_allowed(count=2)
+    if not allowed:
+        st.warning(reason)
+        return None
+    if not gemini_ready():
+        st.warning("Gemini is not configured, so the A/B race cannot run the cloud half.")
+        return None
+    if not st.session_state.get("race_cost_ack"):
+        st.warning("Confirm the Gemini cost notice before running an A/B race.")
+        return None
+    cap_ok, cap_reason = _gemini_allowed()
+    if not cap_ok:
+        st.warning(cap_reason)
+        return None
+
+    def update(local_state: str, cloud_state: str,
+               local_ms: float | None = None, cloud_ms: float | None = None) -> None:
+        if status is not None:
+            status.markdown(
+                render_ab_progress(local_state, cloud_state, local_ms, cloud_ms),
+                unsafe_allow_html=True,
+            )
+
+    now = time.time()
+    st.session_state["playground_runs"] = [*list(st.session_state.get("playground_runs", [])), now, now]
+
+    from providers import run_demo, run_gemini, run_local
+
+    update("running", "queued")
+    try:
+        try:
+            local_result = run_local(prompt)
+            fallback_reason = None
+        except Exception:
+            logging.warning("Local worker unavailable during A/B race; using free demo")
+            local_result = run_demo(prompt)
+            fallback_reason = "Local worker unavailable; free built-in demo responder used."
+        local_result = _finalize_manual_run(
+            prompt, local_result,
+            fallback_reason or "A/B race: Local Qwen (fresh call)",
+            fallback=bool(fallback_reason),
+        )
+        local_ms = local_result.get("latency_ms")
+        update("done", "waiting", local_ms)
+    except Exception:
+        logging.exception("Local half of A/B race failed")
+        st.error("The local half could not finish. No cloud call was started.")
+        return None
+
+    # The SDK call is synchronous. A worker thread lets the UI show progress and
+    # lets us stop waiting after the cap; the result is logged as a timeout.
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import TimeoutError as FutureTimeout
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cc-gemini")
+    try:
+        # Reserve the cloud slot only once the local half has finished, so a local
+        # failure can never burn a Gemini daily run without making a cloud call.
+        try:
+            cc_db.reserve_gemini_run()
+        except Exception:
+            logging.exception("Gemini run could not be reserved for A/B race")
+            st.warning("The Gemini daily cap cannot be verified, so the cloud run was blocked.")
+            return None
+        future = executor.submit(run_gemini, prompt)
+        try:
+            cloud_result = future.result(timeout=AB_CLOUD_TIMEOUT_SECONDS)
+            update("done", "done", local_ms, cloud_result.get("latency_ms"))
+            cloud_result = _finalize_manual_run(
+                prompt, cloud_result, "A/B race: Cloud Gemini (fresh call)"
+            )
+        except FutureTimeout:
+            future.cancel()
+            message = f"Gemini did not respond within {AB_CLOUD_TIMEOUT_SECONDS:.0f}s."
+            logging.warning("A/B race cloud timeout: %s", message)
+            # future.cancel() cannot stop a thread that is already running; if the
+            # cloud call finishes late, record it instead of silently dropping the
+            # (possibly billable) result.
+            def _log_late(fut):
+                try:
+                    late_result = fut.result()
+                except Exception:
+                    return
+                try:
+                    _finalize_manual_run(
+                        prompt, late_result,
+                        f"A/B race: Cloud Gemini (late response after {AB_CLOUD_TIMEOUT_SECONDS:.0f}s timeout)",
+                    )
+                    logging.warning("A/B race cloud call finished late and was logged.")
+                except Exception:
+                    logging.exception("Late Gemini result could not be logged")
+            future.add_done_callback(_log_late)
+            update("done", "timeout", local_ms, AB_CLOUD_TIMEOUT_SECONDS * 1000)
+            cloud_result = {
+                "answer": "",
+                "model": "Gemini",
+                "provider": "Gemini Cloud",
+                "latency_ms": AB_CLOUD_TIMEOUT_SECONDS * 1000,
+                "request_latency_ms": AB_CLOUD_TIMEOUT_SECONDS * 1000,
+                "energy_wh": None,
+                "co2e_g": None,
+                "grid_intensity": None,
+                "measurement_method": "Cloud call timed out",
+                "average_gpu_power_w": None,
+            }
+            cloud_result = _log_ab_outcome(
+                prompt, cloud_result,
+                f"A/B race: Cloud Gemini timed out after {AB_CLOUD_TIMEOUT_SECONDS:.0f}s",
+                status="timeout",
+                error_message=message,
+                quality="N/A",
+                quality_reason="No cloud response arrived before the timeout.",
+            )
+        except Exception as exc:
+            message = f"Gemini call failed: {type(exc).__name__}: {exc}"
+            logging.exception("A/B race cloud call failed")
+            update("done", "error", local_ms)
+            cloud_result = {
+                "answer": "",
+                "model": "Gemini",
+                "provider": "Gemini Cloud",
+                "latency_ms": None,
+                "request_latency_ms": None,
+                "energy_wh": None,
+                "co2e_g": None,
+                "grid_intensity": None,
+                "measurement_method": "Gemini API",
+                "average_gpu_power_w": None,
+            }
+            cloud_result = _log_ab_outcome(
+                prompt, cloud_result, "A/B race: Cloud Gemini failed",
+                status="error", error_message=message,
+                quality="N/A", quality_reason="No usable cloud response was returned.",
+            )
+        return {
+            "prompt": prompt, "local": local_result, "cloud": cloud_result,
+            "at": time.time(),
+        }
+    except Exception:
+        logging.exception("A/B race failed")
+        st.error("The A/B race could not finish. The local half may still have been logged.")
+        return None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+def _race_value(result: dict, key: str, fmt=None) -> str:
+    value = result.get(key)
+    try:
+        if value is None or pd.isna(value):
+            return "N/A"
+    except (TypeError, ValueError):
+        pass
+    return html.escape(str(fmt(value) if fmt else _json_value(value)))
+
+def _row_to_result(row: pd.Series) -> dict:
+    """Map a prepared DB row to the shape the A/B result renderer expects."""
+    keys = (
+        "id", "row_id", "timestamp", "prompt", "complexity", "selected_model",
+        "provider", "latency_ms", "request_latency_ms", "energy_wh", "co2e_g",
+        "escalated", "quality_check", "quality_reason", "routing_reason",
+        "request_status", "error_message", "measurement_method", "grid_intensity",
+        "grid_source", "grid_zone",
+    )
+    result = {key: row.get(key) for key in keys}
+    result["model"] = row.get("selected_model") or row.get("model")
+    rid = row.get("row_id")
+    result["request_id"] = rid if not pd.isna(rid) else row.get("id")
+    return result
+
+def find_replay_pair(df: pd.DataFrame | None) -> dict | None:
+    """Reuse a real logged local/cloud pair when no live cloud call is available."""
+    if df is None or df.empty:
+        return None
+    real = (
+        df["tier"].isin([LOCAL, CLOUD])
+        & df["status_n"].isin(SUCCESS_STATUSES)
+        & ~df["is_cache"]
+        & ~df["is_demo"]
+    )
+    candidates = df.loc[real]
+    if candidates.empty:
+        return None
+
+    prompts = candidates.sort_values("ts", ascending=False)["prompt"]
+    prompts = prompts.fillna("").astype(str).str.strip().unique()
+    for prompt in prompts:
+        if not prompt:
+            continue
+        group = candidates[candidates["prompt"].fillna("").astype(str).str.strip() == prompt]
+        if not {LOCAL, CLOUD}.issubset(set(group["tier"])):
+            continue
+        local = group[group["tier"] == LOCAL].sort_values("ts", ascending=False).iloc[0]
+        cloud = group[group["tier"] == CLOUD].sort_values("ts", ascending=False).iloc[0]
+        return {
+            "prompt": prompt, "local": _row_to_result(local), "cloud": _row_to_result(cloud),
+            "replay": True, "paired": True, "at": time.time(),
+        }
+
+    # No same-prompt pair exists: fall back to the newest real calls on each path.
+    local_rows = candidates[candidates["tier"] == LOCAL].sort_values("ts", ascending=False)
+    cloud_rows = candidates[candidates["tier"] == CLOUD].sort_values("ts", ascending=False)
+    if local_rows.empty or cloud_rows.empty:
+        return None
+    return {
+        "prompt": "Logged local and cloud calls",
+        "local": _row_to_result(local_rows.iloc[0]),
+        "cloud": _row_to_result(cloud_rows.iloc[0]),
+        "replay": True, "paired": False, "at": time.time(),
+    }
+
+def render_ab_result(pair: dict) -> None:
+    """Show one pair of fresh or replayed runs with explicit measurement caveats."""
+    local, cloud = pair["local"], pair["cloud"]
+    if pair.get("replay"):
+        label = (
+            "Recorded real pair · replayed from carbon_cascade.db"
+            if pair.get("paired") else
+            "Recorded real calls · different prompts, shown side by side"
+        )
+        st.markdown(
+            f'<div class="race-replay"><b>{label}</b> · not a live run · not a benchmark</div>',
+            unsafe_allow_html=True,
+        )
+    local_receipt = build_run_receipt(pair["prompt"], "Local Qwen", local)
+    cloud_receipt = build_run_receipt(pair["prompt"], "Cloud Gemini", cloud)
+    reading = grid.get_grid()
+    grid_value = local.get("grid_intensity")
+    if not _is_positive(grid_value):
+        grid_value = reading.value
+    cloud_estimate = cloud_baseline.estimate(grid_value)
+    local_energy = local.get("energy_wh")
+    delta = cloud_baseline.compare(local_energy, grid_value)
+    lat_l, lat_c = local.get("latency_ms"), cloud.get("latency_ms")
+    cloud_status = str(cloud.get("request_status") or "").strip().lower()
+    if cloud_status == "timeout":
+        verdict = (
+            f"Cloud timed out after <b>{AB_CLOUD_TIMEOUT_SECONDS:.0f}s</b> — logged as a "
+            "timeout, not estimated. No latency ratio is claimed."
+        )
+    elif cloud_status == "error":
+        verdict = "Cloud call failed — logged as an error, not estimated. No latency ratio is claimed."
+    elif _ab_is_real(local) and _ab_is_real(cloud):
+        ratio = max(float(lat_l), float(lat_c)) / min(float(lat_l), float(lat_c))
+        if float(lat_c) > float(lat_l):
+            verdict = f"Local was <b>{ratio:.0f}× faster</b> on this pair (n=1)."
+        elif float(lat_l) > float(lat_c):
+            verdict = f"Cloud was <b>{ratio:.0f}× faster</b> on this pair (n=1)."
+        else:
+            verdict = "Latency was effectively tied on this pair (n=1)."
+    else:
+        verdict = "A latency ratio needs two successful real calls; this pair does not have them."
+
+    def card(result: dict, receipt: dict, tier: str, name: str) -> str:
+        status = str(result.get("request_status") or "").strip().lower()
+        rows = [
+            ("Request ID", _race_value(result, "request_id")),
+            ("Recorded", _race_value(result, "timestamp")),
+            ("Provider", _race_value(result, "provider")),
+            ("Model", _race_value(result, "model")),
+            ("Status", _race_value(result, "request_status")),
+            ("Quality", _race_value(result, "quality_check")),
+            ("GPU energy", _race_value(result, "energy_wh", lambda v: f"{float(v):.6g} Wh")),
+            ("CO₂e", _race_value(result, "co2e_g", lambda v: f"{float(v):.6g} g")),
+            ("Measurement", html.escape(str(receipt["measurement_status"]))),
+            ("Method", _race_value(result, "measurement_method")),
+        ]
+        if tier == "cloud" and not _is_positive(result.get("energy_wh")):
+            est = cloud_estimate
+            energy_range = (
+                f'{est["energy_wh"]:.2f} Wh '
+                f'({est["energy_low_wh"]:.2f}–{est["energy_high_wh"]:.2f})'
+            )
+            rows.insert(6, (
+                "Cloud estimate",
+                f'<span class="est-badge">ESTIMATE</span> {html.escape(energy_range)}',
+            ))
+            if est["co2e_g"] is not None:
+                co2e_range = (
+                    f'{est["co2e_g"]:.4g} g '
+                    f'({est["co2e_low_g"]:.4g}–{est["co2e_high_g"]:.4g})'
+                )
+                rows.insert(8, (
+                    "Est. CO₂e",
+                    f'<span class="est-badge">ESTIMATE</span> {html.escape(co2e_range)}',
+                ))
+        body = "".join(
+            f'<div class="race-row"><span>{label}</span><b>{value}</b></div>'
+            for label, value in rows
+        )
+        hero = _race_value(result, "latency_ms", lambda v: f"{float(v):,.0f} ms")
+        hero_label = "timeout cap" if status == "timeout" else (
+            "failed" if status == "error" else "latency"
+        )
+        run_label = "logged run" if pair.get("replay") else "fresh run"
+        return (
+            f'<article class="race-card {tier}">'
+            f'<div class="race-name"><b>{name}</b><span>{run_label}</span></div>'
+            f'<div class="race-hero">{hero}<small>{hero_label}</small></div>'
+            f'<div class="race-rows">{body}</div></article>'
+        )
+
+    st.markdown(
+        '<div class="race-grid">'
+        + card(local, local_receipt, "local", "Local Qwen")
+        + card(cloud, cloud_receipt, "cloud", "Cloud Gemini")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+    if delta:
+        point = delta["savings"] * 100
+        low = delta["savings_low"] * 100
+        high = delta["savings_high"] * 100
+        if point >= 0:
+            headline = f"Local used <b>{point:.0f}% less energy</b> than the cloud estimate"
+        else:
+            headline = f"Local used <b>{abs(point):.0f}% more energy</b> than the cloud estimate"
+        st.markdown(
+            '<div class="race-delta">'
+            f'<span class="est-badge">ESTIMATE-BASED</span>'
+            f'<div><b>{headline}</b> '
+            f'(range {low:.0f}% to {high:.0f}%).</div>'
+            f'<small>Local {delta["local_energy_wh"]:.4g} Wh measured by NVML · '
+            f'cloud {delta["cloud_energy_wh"]:.2f} Wh '
+            f'({delta["cloud_low_wh"]:.2f}–{delta["cloud_high_wh"]:.2f}) from the '
+            f'published baseline. {html.escape(delta["source"])}. '
+            f'{html.escape(delta["caveat"])}</small>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    st.markdown(f'<div class="race-verdict">{verdict}</div>', unsafe_allow_html=True)
+    if pair.get("replay"):
+        caveat = (
+            'Recorded rows from carbon_cascade.db · cache hits, demos and failures excluded · '
+            'single recorded pair (n=1) · not a live run and not a benchmark. '
+            'Cloud energy is not measured here; the cloud figure is an external estimate with '
+            'an explicit range, shown separately.'
+        )
+    else:
+        caveat = (
+            f'Single fresh pair · cache bypassed · cloud wait capped at '
+            f'{AB_CLOUD_TIMEOUT_SECONDS:.0f}s · not a benchmark. A timeout is logged as a '
+            'timeout; the provider call may still finish in the background. Cloud energy is '
+            'not measured here; the cloud figure is an external estimate with an explicit range, '
+            'shown separately.'
+        )
+    st.markdown(f'<p class="race-caveat">{caveat}</p>', unsafe_allow_html=True)
+
+@st.fragment
+def render_ab_race_panel(key: str = "playground", df: pd.DataFrame | None = None) -> None:
+    """Live A/B race when possible; otherwise replay one recorded real pair."""
+    default_prompt = str(st.session_state.get("playground_prompt", "") or "")
+    st.session_state.setdefault(f"ab_prompt_{key}", default_prompt)
+    guest = sf.is_judge_guest()
+    live = gemini_ready() and not guest
+    with st.container(key=f"race_{key}"):
+        st.markdown(
+            '<div class="race-head"><div>'
+            f'<span class="micro">{"Judge demo · 45-second proof" if live else "Judge demo · recorded proof"}</span>'
+            '<h3>A/B race</h3>'
+            + (
+                '<p>Send one prompt to both paths. Fresh calls only — the exact prompt cache is '
+                'bypassed so you see a real measurement, not a replayed answer.</p>'
+                if live else
+                '<p>One recorded real pair from the database is shown below. No prompt input, '
+                'no cloud spend, no live call.</p>' if guest else
+                '<p>Live cloud calls are unavailable in this setup. One recorded real pair is '
+                'shown below so the comparison still comes from the database.</p>'
+            )
+            + '</div><span class="race-badge">Local vs Cloud</span></div>',
+            unsafe_allow_html=True,
+        )
+        if guest:
+            prompt, clicked = "", False
+        else:
+            prompt = st.text_area(
+                "Prompt for both models",
+                height=84,
+                max_chars=PLAYGROUND_MAX_PROMPT,
+                key=f"ab_prompt_{key}",
+                help="The same text is sent to Local Qwen and Cloud Gemini.",
+            )
+            if gemini_ready():
+                st.checkbox(
+                    "I understand the cloud half sends this prompt to Gemini and may spend credits.",
+                    key="race_cost_ack",
+                )
+            else:
+                st.caption("Gemini is not configured, so the A/B race is unavailable. Add GEMINI_API_KEY and GEMINI_MODEL to enable it.")
+            clicked = st.button(
+                "Run A/B race  →",
+                type="primary",
+                key=f"race_button_{key}",
+                width="stretch",
+                disabled=not prompt.strip() or not gemini_ready(),
+                help="Enter a prompt and configure Gemini to enable the race." if not gemini_ready() else None,
+            )
+        if clicked:
+            status = st.empty()
+            pair = _run_ab_pair(prompt.strip(), status=status)
+            status.empty()
+            if pair:
+                st.session_state["ab_last"] = pair
+                st.session_state["refresh_token"] = st.session_state.get("refresh_token", 0) + 1
+                st.rerun()
+        pair = st.session_state.get("ab_last")
+        if pair:
+            render_ab_result(pair)
+        else:
+            replay = find_replay_pair(df)
+            if replay:
+                render_ab_result(replay)
+            else:
+                st.markdown(
+                    '<div class="race-empty">No A/B race yet, and no recorded local/cloud pair '
+                    'is available. Run one real pair to create the comparison.</div>',
+                    unsafe_allow_html=True,
+                )
+
+def page_playground(embedded: bool = False, df: pd.DataFrame | None = None) -> None:
     """Interactive inference workspace; free local routing with archived Gemini info."""
     if embedded:
-        section(
-            "Try Carbon Cascade",
-            "Your AI workspace — ask a question, choose how it is processed, and explore the result.",
+        st.markdown(
+            '<div class="section-head" style="padding-top:8px">'
+            '<div><div class="section-title-row"><h2>Run a prompt</h2>'
+            '<span class="section-count">Main demo</span></div>'
+            '<p>Choose a mode, send a prompt, and inspect the real route and measurement below.</p></div>'
+            '</div>',
+            unsafe_allow_html=True,
         )
     else:
         page_header(
             "Playground",
-            "Try automatic routing, local Qwen, or cloud Gemini. Each completed run is recorded "
+            "Try local-first routing, local Qwen, or cloud Gemini. Each completed run is recorded "
             "through the existing routing logger. Cloud Gemini is optional.",
         )
         section("Your AI workspace", "Ask a question and see how Carbon Cascade handles it.")
 
     # Friendly introduction and clear explanation of the three original modes.
     with st.container(border=True):
-        st.markdown("### What would you like to explore?")
+        st.markdown("### Run your prompt here")
         st.write(
-            "Type a question below. Carbon Cascade will send it to an AI model and show "
-            "you the response alongside the performance measurements that are available."
+            "This is the core Carbon Cascade demo. Enter a prompt, pick a routing mode, and review the "
+            "response with its recorded provider, latency, GPU energy, and CO₂e."
         )
-        st.caption("Free by default. Cloud Gemini is optional and can spend credits when selected.")
+        st.caption("Best for judges: start with **Local Qwen** for a full on-device measurement. Cloud Gemini is optional and may spend credits.")
         st.caption(
             "Cloud Gemini sends your prompt to the configured Gemini model. Energy and CO₂e "
             "are never measured for cloud calls and stay N/A."
         )
         mode_cards = st.columns(3)
         with mode_cards[0]:
-            st.markdown("**⚡ Auto routing**")
-            st.caption("Carbon Cascade chooses a model using its routing and quality-check logic.")
+            st.markdown("**Auto routing · local-first**")
+            st.caption("Runs local Qwen first and applies basic format checks. It does not call Gemini automatically.")
         with mode_cards[1]:
-            st.markdown("**💻 Local Qwen**")
+            st.markdown("**Local Qwen**")
             st.caption("Runs Qwen on your connected local worker. Your computer must be on.")
         with mode_cards[2]:
-            st.markdown("**☁️ Cloud Gemini**")
+            st.markdown("**Cloud Gemini**")
             st.caption("Sends your prompt to the configured Gemini cloud model.")
 
         st.divider()
@@ -1828,9 +1923,9 @@ def page_playground(embedded: bool = False) -> None:
             ("Technology", "Suggest three ways AI can help reduce traffic congestion."),
         ]
         example_cols = st.columns(3)
-        for col, (label, example) in zip(example_cols, examples):
+        for col, (label, example) in zip(example_cols, examples, strict=True):
             with col:
-                if st.button(label, key=f"playground_example_{label}", use_container_width=True):
+                if st.button(label, key=f"playground_example_{label}", width="stretch"):
                     st.session_state["playground_prompt"] = example
 
         prompt = st.text_area(
@@ -1845,16 +1940,21 @@ def page_playground(embedded: bool = False) -> None:
             "Your completed inference is added to the existing routing logs. "
             "Repeating the exact question reuses a cached answer when available."
         )
+        clean_prompt = prompt.strip()
+        run_disabled = not clean_prompt or (mode == "Cloud Gemini" and not gemini_ready())
         run_clicked = st.button(
             "Run my prompt  →",
             type="primary",
             key="playground_run",
-            use_container_width=True,
+            width="stretch",
+            disabled=run_disabled,
+            help="Enter a prompt to run." if not clean_prompt else (
+                "Set a Gemini key to run cloud mode." if mode == "Cloud Gemini" and not gemini_ready() else None
+            ),
         )
 
     if run_clicked:
         allowed, limit_reason = _playground_allowed()
-        clean_prompt = prompt.strip()
         if not allowed:
             st.warning(limit_reason)
         elif not clean_prompt:
@@ -1904,6 +2004,8 @@ def page_playground(embedded: bool = False) -> None:
                     st.session_state["playground_last_result"] = {
                         "prompt": clean_prompt, "mode": mode, "result": result,
                     }
+                    st.session_state["refresh_token"] = st.session_state.get("refresh_token", 0) + 1
+                    st.rerun()
             except Exception:
                 logging.exception("Gemini Playground run failed")
                 st.error("We couldn't complete that run. Please try again.")
@@ -1920,12 +2022,6 @@ def page_playground(embedded: bool = False) -> None:
                         if mode == "Auto":
                             from router import route_prompt
                             result = route_prompt(clean_prompt)
-                        elif mode == "Cloud Gemini":
-                            from providers import run_gemini
-                            result = run_gemini(clean_prompt)
-                            result = _finalize_manual_run(
-                                clean_prompt, result, "Manual Playground selection: Cloud Gemini"
-                            )
                         else:
                             from providers import run_demo, run_local
                             try:
@@ -1958,6 +2054,8 @@ def page_playground(embedded: bool = False) -> None:
                     "mode": mode,
                     "result": result,
                 }
+                st.session_state["refresh_token"] = st.session_state.get("refresh_token", 0) + 1
+                st.rerun()
             except Exception:
                 logging.exception("Playground run failed")
                 st.error("We couldn't complete that run. Please try again.")
@@ -1994,45 +2092,685 @@ def page_playground(embedded: bool = False) -> None:
                 f"Status: {result.get('request_status', 'completed')} · "
                 f"Quality check: {result.get('quality_check', 'N/A')}"
             )
+            if result.get("carbon_aware"):
+                grid = result.get("grid_intensity")
+                grid_txt = f"{float(grid):g} g/kWh" if grid is not None else "not configured"
+                st.caption(f"Carbon-aware: grid intensity {grid_txt} recorded with this route.")
             if result.get("error_message"):
                 st.caption("A provider error was recorded for this run. Details are in the server log.")
             if result.get("quality_reason"):
                 st.caption(f"Quality detail: {result['quality_reason']}")
             render_run_receipt(previous["prompt"], previous["mode"], result)
 
+def latest_decision_receipt(df: pd.DataFrame | None) -> tuple[str, dict | None]:
+    """One real logged request as a trace, plus its privacy-safe receipt."""
+    if df is None or df.empty:
+        return "", None
+    row = df.iloc[0]
+
+    def txt(value, limit: int | None = None) -> str:
+        out = str(_json_value(value))
+        if limit and len(out) > limit:
+            out = out[:limit - 1] + "…"
+        return html.escape(out)
+
+    fingerprint = str(data_protection.prompt_fingerprint(str(row.get("prompt") or "")))
+    fingerprint = fingerprint[:16] + ("…" if len(fingerprint) > 16 else "")
+    quality = txt(row.get("quality_n") or row.get("quality_check") or "N/A")
+    status = txt(row.get("status_n") or row.get("request_status") or "N/A")
+    model = txt(row.get("selected_model") or row.get("provider") or "Unknown", 26)
+    provider = txt(row.get("provider") or "Unknown", 26)
+
+    steps = [
+        ("01 · Prompt", "Keyed fingerprint", txt(fingerprint)),
+        ("02 · Classify", "Complexity", txt(row.get("complexity_n") or "Unknown")),
+        ("03 · Route", model, provider),
+        ("04 · Carbon", "Grid intensity", txt(f_sig(row.get("grid_intensity"), " g/kWh"))),
+        ("05 · Respond", "Latency", txt(f_sig(row.get("latency_ms"), " ms"))),
+        ("06 · Measure", "GPU energy", txt(f_sig(row.get("energy_wh"), " Wh"))),
+        ("07 · Verify", "Quality / status", f"{quality} · {status}"),
+    ]
+    flow = "".join(
+        f'<div class="decision-step"><span>{html.escape(label)}</span>'
+        f'<b>{value}</b><small>{detail}</small></div>'
+        for label, value, detail in steps
+    )
+    html_out = (
+        '<section class="decision-receipt" aria-label="Latest decision receipt">'
+        '<div class="decision-head"><span class="micro">Latest decision receipt</span>'
+        f'<b>#{txt(row.get("row_id") or row.get("id") or "N/A")} · '
+        f'{txt(latest_label(df))}</b></div>'
+        f'<div class="decision-flow">{flow}</div>'
+        f'<div class="energy-meter">'
+        '<div class="energy-meter-bar"></div>'
+        f'<span class="energy-meter-label">Measured GPU energy · {html.escape(f_sig(row.get("energy_wh"), " Wh"))}</span>'
+        '</div>'
+        '<div class="decision-foot">'
+        f'<span><b>Routing reason · </b>'
+        f'{txt(row.get("routing_reason") or "No routing reason recorded.", 140)}</span>'
+        f'<span><b>Measurement · </b>'
+        f'{txt(row.get("measurement_method") or "No measurement method recorded.", 100)}'
+        f'<br><b>CO₂e · </b>{txt(f_sig(row.get("co2e_g"), " g"))}</span>'
+        '</div></section>'
+    )
+
+    tier = str(row.get("tier") or "").lower()
+    mode = "Local Qwen" if tier == LOCAL else "Cloud Gemini" if tier == CLOUD else "Recorded run"
+    receipt_result = _row_to_result(row)
+    receipt = build_run_receipt(str(row.get("prompt") or ""), mode, receipt_result)
+    return html_out, receipt
+
+def classify_demo() -> None:
+    """Show the complexity decision only: no model call, no credits, no DB write."""
+    from router import classify_prompt, classify_signals
+
+    section("See the routing decision", "Classifier only — no model call, no credits, no database write.")
+    with st.container(key="classify_demo"):
+        prompt = st.text_input(
+            "Try a prompt",
+            key="classify_prompt",
+            max_chars=PLAYGROUND_MAX_PROMPT,
+            placeholder="Explain a MOSFET in simple terms",
+            help="This runs the same structural heuristic as the router. It does not send a prompt to any model.",
+        )
+        if st.button(
+            "Classify prompt  →", key="classify_button", width="content",
+            disabled=not prompt.strip(),
+        ):
+            signals = classify_signals(prompt.strip())
+            complexity = str(classify_prompt(prompt.strip())).title()
+            reason = (
+                "Local-first default · simple prompt"
+                if complexity == "Simple" else
+                "Local-first default · moderate prompt"
+                if complexity == "Moderate" else
+                "Local-first default · complex prompt; Gemini stays a manual exception"
+            )
+            st.markdown(
+                '<div class="classify-result">'
+                f'<span><b>{html.escape(complexity)}</b> · {html.escape(reason)}</span>'
+                '<small>No model call · no credits · no database write</small>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"Signals: {signals['word_count']} words · "
+                f"{signals['sentence_count']} sentences · "
+                f"{signals['technical_terms']} technical terms · "
+                f"{signals['complex_keywords']} complex keywords · "
+                f"{signals['code_markers']} code markers · "
+                f"{'multi-part' if signals['multi_part'] else 'single question'} · "
+                f"{signals['question_marks']} question mark(s)."
+            )
+
+def _metric_ci(metric: dict | None, unit: str, digits: int = 4) -> str:
+    """Mean with a 95% bootstrap CI, or N/A when nothing was measured."""
+    if not metric or metric.get("mean") is None:
+        return "N/A"
+    mean = float(metric["mean"])
+    low = metric.get("ci_low")
+    high = metric.get("ci_high")
+    if low is None or high is None or abs(float(high) - float(low)) < 1e-12:
+        return f"{mean:.{digits}g} {unit}"
+    return f"{mean:.{digits}g} {unit} [{float(low):.{digits}g}–{float(high):.{digits}g}]"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def benchmark_summary(token: int = 0) -> dict:
+    """Controlled local benchmark aggregates; empty when nothing has been run."""
+    try:
+        import benchmark as cc_bench
+        return cc_bench.summarize(cc_db.load_benchmark())
+    except Exception:
+        logging.exception("Benchmark summary could not be read")
+        return {
+            "n": 0, "energy_wh": {}, "latency_ms": {}, "by_class": {},
+            "model": None, "grid": None,
+        }
+
+
+def render_benchmark_evidence(bench: dict, reading: grid.GridReading) -> None:
+    """Show the controlled local benchmark and the external cloud estimate."""
+    n = int(bench.get("n") or 0)
+    est = cloud_baseline.estimate(reading.value)
+    energy = bench.get("energy_wh") or {}
+    latency = bench.get("latency_ms") or {}
+    model = html.escape(str(bench.get("model") or "local model"))
+    delta = cloud_baseline.compare(energy.get("mean"), reading.value)
+
+    if n:
+        headline = (
+            f"{n:,} controlled local runs · {len(bench.get('by_class') or {})} prompt classes"
+        )
+        sub = (
+            "Every run used the same model and the same NVML sampler as the worker. "
+            "Means carry bootstrap 95% confidence intervals. Cloud is not benchmarked; "
+            "the cloud figure below is a published estimate."
+        )
+        runs_value = f"{n:,}"
+        energy_value = _metric_ci(energy, "Wh", 3)
+        latency_value = _metric_ci(latency, "ms", 4)
+    else:
+        headline = "Controlled local benchmark not run yet"
+        sub = (
+            "Run `python benchmark.py --per-class 40 --write` to record 200 real local "
+            "runs across five prompt classes. Until then no benchmark claim is made."
+        )
+        runs_value = "0"
+        energy_value = "N/A"
+        latency_value = "N/A"
+
+    cards = (
+        '<article class="evidence-card"><span>Local runs</span>'
+        f'<b>{html.escape(runs_value)}</b><small>real NVML measurements</small></article>'
+        '<article class="evidence-card"><span>Energy per prompt</span>'
+        f'<b>{html.escape(energy_value)}</b><small>mean [95% CI]</small></article>'
+        '<article class="evidence-card"><span>Latency per prompt</span>'
+        f'<b>{html.escape(latency_value)}</b><small>mean [95% CI]</small></article>'
+        '<article class="evidence-card"><span>Cloud baseline</span>'
+        f'<b>{est["energy_wh"]:.2f} Wh</b>'
+        f'<small>ESTIMATE · {est["energy_low_wh"]:.2f}–{est["energy_high_wh"]:.2f}</small></article>'
+    )
+
+    rows = ""
+    for name, stats in (bench.get("by_class") or {}).items():
+        rows += (
+            f'<tr><td>{html.escape(name.replace("_", " "))}</td>'
+            f'<td>{int(stats.get("n") or 0)}</td>'
+            f'<td>{html.escape(_metric_ci(stats.get("energy_wh"), "Wh", 3))}</td>'
+            f'<td>{html.escape(_metric_ci(stats.get("latency_ms"), "ms", 4))}</td></tr>'
+        )
+    table = (
+        '<table class="bench-table"><thead><tr><th>Prompt class</th><th>n</th>'
+        '<th>Energy per prompt</th><th>Latency per prompt</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table>'
+    ) if rows else ""
+
+    if delta:
+        point, low, high = delta["savings"] * 100, delta["savings_low"] * 100, delta["savings_high"] * 100
+        if point >= 0:
+            delta_text = (
+                f"The measured local mean is <b>{point:.0f}% lower</b> than the cloud estimate "
+                f"(range {low:.0f}%–{high:.0f}%)."
+            )
+        else:
+            delta_text = (
+                f"The measured local mean is <b>{abs(point):.0f}% higher</b> than the cloud "
+                f"estimate (range {low:.0f}%–{high:.0f}%)."
+            )
+        delta_html = (
+            '<div class="evidence-delta">'
+            '<span class="est-badge">ESTIMATE-BASED</span> '
+            f'{delta_text} <small>{html.escape(delta["source"])}. '
+            f'{html.escape(delta["caveat"])}</small></div>'
+        )
+    else:
+        delta_html = ""
+
+    st.markdown(
+        '<section class="evidence-band" aria-label="Benchmark evidence">'
+        '<div class="evidence-head"><span class="micro">Evidence · controlled benchmark</span>'
+        f'<h3>{html.escape(headline)}</h3><p>{html.escape(sub)}</p></div>'
+        f'<div class="evidence-grid">{cards}</div>'
+        f'{table}'
+        f'<div class="evidence-grid-note">Model: {model} · grid: {html.escape(reading.display)} '
+        f'({html.escape(reading.label)} · {html.escape(reading.zone)})</div>'
+        f'{delta_html}'
+        '</section>',
+        unsafe_allow_html=True,
+    )
+
+
+def page_judge(df: pd.DataFrame | None) -> None:
+    """One screen: problem, decision, live proof, impact and methodology."""
+    d = df if df is not None else pd.DataFrame()
+    groups = {}
+    if not d.empty:
+        groups = {
+            name: group_metrics(d[d["tier"] == name])
+            for name in (LOCAL, CLOUD) if (d["tier"] == name).any()
+        }
+    local, _cloud, known = local_share(d) if not d.empty else (0, 0, 0)
+    local_pct = local / known * 100 if known else np.nan
+    measured = int(d["energy_wh"].notna().sum()) if not d.empty else 0
+    reading = grid.get_grid()
+    bench = benchmark_summary(st.session_state.get("refresh_token", 0))
+
+    st.html(
+        '<section class="judge-screen" aria-label="Judge mode">'
+        '<div class="judge-lead">'
+        '<span class="micro">Judge mode · one-screen proof</span>'
+        '<h2>Cloud-first AI wastes energy. Route the easy work locally.</h2>'
+        '<p>Carbon Cascade makes AI greener by intelligently selecting where and how a prompt '
+        'is processed, while tracking its performance, energy consumption, and estimated carbon footprint.</p>'
+        '</div>'
+        f'<div class="judge-flow">'
+        '<div><span class="micro">01 · Problem</span><b>Every prompt goes to the biggest model</b>'
+        '<p>Latency, API spend and off-device data go up; energy accountability goes down.</p></div>'
+        '<div><span class="micro">02 · Decision</span><b>Classify → local-first → verify</b>'
+        '<p>Starts local, records complexity and grid intensity, and falls back to the demo responder if local checks fail.</p></div>'
+        f'<div><span class="micro">03 · Evidence</span><b>{known:,} routed · {html.escape(f_pct(local_pct))} local</b>'
+        f'<p>{measured:,} measured energy rows. Every claim carries its sample size.</p></div>'
+        '<div><span class="micro">04 · Impact</span><b>Measured locally, honest on cloud</b>'
+        '<p>One A/B race shows measured local energy next to a labelled cloud estimate with a range.</p></div>'
+        '</div></section>'
+    )
+
+    # WebGL routing flow — full HTML (WebGL + JS) must go through the components
+    # iframe; st.html sanitizes with DOMPurify and strips scripts/canvas.
+    # Feed the card the same real aggregates the rest of Judge mode uses so its
+    # numbers can never drift from the database.
+    _flow_stats = {
+        "total": 0, "local": 0, "cloud": 0, "baseline": 0, "energy": None, "grid": None,
+        "grid_label": reading.label, "grid_zone": reading.zone,
+        "grid_provider": reading.provider, "grid_live": reading.live,
+        "grid_stale": reading.stale,
+        "cloud_est": cloud_baseline.CLOUD_MEDIAN_WH,
+        "cloud_low": cloud_baseline.CLOUD_LOW_WH,
+        "cloud_high": cloud_baseline.CLOUD_HIGH_WH,
+        "bench_n": int(bench.get("n") or 0),
+        "bench_energy": (bench.get("energy_wh") or {}).get("mean"),
+        "bench_energy_low": (bench.get("energy_wh") or {}).get("ci_low"),
+        "bench_energy_high": (bench.get("energy_wh") or {}).get("ci_high"),
+        "bench_latency": (bench.get("latency_ms") or {}).get("mean"),
+        "bench_latency_low": (bench.get("latency_ms") or {}).get("ci_low"),
+        "bench_latency_high": (bench.get("latency_ms") or {}).get("ci_high"),
+    }
+    if not d.empty:
+        _flow_stats["total"] = len(d)
+        _flow_stats["local"] = int((d["tier"] == LOCAL).sum())
+        _flow_stats["cloud"] = int((d["tier"] == CLOUD).sum())
+        if "is_baseline" in d:
+            _flow_stats["baseline"] = int(d["is_baseline"].fillna(False).astype(bool).sum())
+        _energy = d["energy_wh"].dropna() if "energy_wh" in d else pd.Series(dtype=float)
+        if len(_energy):
+            _flow_stats["energy"] = round(float(_energy.sum()), 2)
+        _grid = d["grid_intensity"].dropna() if "grid_intensity" in d else pd.Series(dtype=float)
+        if len(_grid):
+            _flow_stats["grid"] = round(float(_grid.iloc[-1]), 1)
+    if reading.value is not None:
+        _flow_stats["grid"] = reading.value
+    _flow_path = Path(__file__).with_name("prototype_anatomy_flow.html")
+    _flow_html = _flow_path.read_text(encoding="utf-8") if _flow_path.exists() else ""
+    if _flow_html.strip():
+        _flow_html = _flow_html.replace(
+            "/*__CC_STATS__*/",
+            "window.__CC_STATS__ = " + json.dumps(_flow_stats) + ";",
+        )
+        st.components.v1.html(_flow_html, height=560, scrolling=False)
+
+    render_benchmark_evidence(bench, reading)
+
+    classify_demo()
+
+    receipt_html, receipt_data = latest_decision_receipt(d)
+    if receipt_html:
+        st.markdown(receipt_html, unsafe_allow_html=True)
+        if receipt_data:
+            stamp = str(receipt_data.get("request_id") or "latest")
+            stamp = stamp.replace(" ", "-").replace("/", "-")
+            with st.container(key="receipt_download"):
+                st.download_button(
+                    "Download latest receipt (JSON)",
+                    json.dumps(receipt_data, indent=2, ensure_ascii=False, default=str).encode("utf-8"),
+                    file_name=f"carbon-cascade-receipt-{stamp}.json",
+                    icon=":material/download:",
+                    width="content",
+                    help="Keyed prompt fingerprint only; no prompt or answer text.",
+                )
+
+    if groups:
+        st.markdown(model_verdict_html(groups), unsafe_allow_html=True)
+    else:
+        st.html(
+            '<p class="race-empty">No model records are logged yet. Run an A/B race below '
+            'to create the first local and cloud pair.</p>'
+        )
+
+    local_rows = d[d["tier"] == LOCAL] if not d.empty else pd.DataFrame()
+    if len(local_rows):
+        local_rows = local_rows[(~local_rows["is_cache"]) & (~local_rows["is_demo"])]
+    local_pass = int((local_rows["quality_n"] == "Pass").sum()) if len(local_rows) else 0
+    st.caption(
+        f"Basic format checks: {local_pass} of {len(local_rows)} real local rows passed. "
+        "Not semantic grading."
+    )
+    st.markdown(
+        '<div class="baseline-note"><b>External baseline only</b>'
+        '<span>Cloud energy is not measured. A published estimate with an explicit range is '
+        'shown; it is not a measured Gemini-only baseline.</span></div>',
+        unsafe_allow_html=True,
+    )
+
+    render_ab_race_panel("judge", d)
+
+    if reading.live:
+        grid_proof = (
+            f'<li>Grid intensity is fetched live from {html.escape(reading.provider)} for zone '
+            f'{html.escape(reading.zone)} and recorded with each route.</li>'
+        )
+        grid_gap = ""
+    else:
+        grid_proof = (
+            '<li>Grid intensity is a configured static factor, recorded with each route '
+            '(not live).</li>'
+        )
+        grid_gap = "<li>Live grid data (no provider was reachable; a static factor is used).</li>"
+    bench_proof = (
+        f'<li>A controlled benchmark of {int(bench.get("n") or 0):,} local runs reports '
+        'bootstrap 95% confidence intervals.</li>'
+        if int(bench.get("n") or 0) else ""
+    )
+    st.markdown(
+        '<section class="proof-split" aria-label="What this proves and does not prove">'
+        '<div><span class="micro">What this proves</span><ul>'
+        '<li>The classifier runs on every prompt.</li>'
+        '<li>The classifier is a multi-signal structural heuristic; all signals are shown in the UI.</li>'
+        '<li>Every route is logged with latency, energy and status.</li>'
+        f'{grid_proof}'
+        '<li>Local GPU energy is measured with NVML.</li>'
+        '<li>The replay pair is a real recorded local/cloud pair.</li>'
+        f'{bench_proof}'
+        '</ul></div>'
+        '<div class="does-not"><span class="micro">What this does not prove</span><ul>'
+        '<li>Measured carbon savings versus a measured Gemini-only baseline; only an external '
+        'estimate is shown.</li>'
+        '<li>Automatic cloud routing or escalation.</li>'
+        '<li>Measured cloud energy or CO₂e.</li>'
+        f'{grid_gap}'
+        '<li>That the configured grid zone matches this machine’s physical location.</li>'
+        '<li>Semantic answer quality at scale.</li>'
+        '</ul></div></section>',
+        unsafe_allow_html=True,
+    )
+
+    st.html(
+        '<div class="judge-method">'
+        '<span class="micro">Methodology · read this before the numbers</span>'
+        '<ul>'
+        '<li>GPU energy comes from NVML sampling during the monitoring window; it is an upper '
+        'bound for the model and includes other GPU work in that window.</li>'
+        '<li>Cloud energy is not measured. A separately labelled external estimate is shown with '
+        'its source and range; it covers the full serving stack while local NVML covers the GPU '
+        'only, so the comparison is directional.</li>'
+        '<li>CO₂e is computed from measured energy and the grid factor stored with that row. '
+        'The grid factor is labelled LIVE or STATIC, with its zone and provider.</li>'
+        '<li>Latency comparisons exclude cache hits, demo fallbacks and failed calls. Every '
+        'headline chip shows how many real calls support it.</li>'
+        '<li>The live routing log is a pilot sample, not a benchmark. The controlled local '
+        'benchmark reports bootstrap 95% confidence intervals and covers local inference only.</li>'
+        '</ul></div>'
+    )
 
 def page_overview(df: pd.DataFrame) -> None:
-    # The Playground is open to every signed-in account; runs are rate-limited.
-    page_playground(embedded=True)
-
     n = len(df)
-    lat = inference_latency(df)
-    lat_avg = lat.mean() if len(lat) else np.nan
-    lat_med = lat.median() if len(lat) else np.nan
-    lat_p95 = lat.quantile(0.95) if len(lat) else np.nan
+    local, cloud, known = local_share(df)
+    local_pct = local / known * 100 if known else np.nan
+    cloud_pct = cloud / known * 100 if known else np.nan
+    measured = int(df["energy_wh"].notna().sum())
+
+    latest_txt = latest_label(df)
+    energy = df["energy_wh"].sum(min_count=1)
     co2e = df["co2e_g"].sum(min_count=1)
-    evaluated = int(df["quality_n"].isin(["Pass", "Fail"]).sum())
-    pass_rate = int((df["quality_n"] == "Pass").sum()) / evaluated * 100 if evaluated else np.nan
-    escalations = int(df["escalated_b"].sum())
-    logged_cache_hits = int(df["is_cache"].sum()) if "is_cache" in df else 0
-    cache_stats = prompt_cache.stats()
+    factor = grid.get_grid()
+    factor_txt = (
+        f"{factor.display} · {factor.label}" if factor.value is not None else "N/A"
+    )
+    local_w = 0.0 if pd.isna(local_pct) else max(0.0, min(100.0, float(local_pct)))
+    cloud_w = 0.0 if pd.isna(cloud_pct) else max(0.0, min(100.0, float(cloud_pct)))
 
-    section("Summary signals", "Derived only from recorded values; missing measurements stay N/A.")
-    kpi_row([
-        kpi("Median inference latency", f_num(lat_med, 0, " ms"),
-            f"avg {f_num(lat_avg, 0, ' ms')} · p95 {f_num(lat_p95, 0, ' ms')} · {len(lat):,} calls",
-            "cyan", trend_label(df, lambda d: inference_latency(d).median())),
-        kpi("Quality pass rate", f_pct(pass_rate), f"{evaluated:,} evaluated", "green"),
-        kpi("Recorded CO₂e", f_sig(co2e, " g"),
-            f"{int(df['co2e_g'].notna().sum()):,} of {n:,} requests recorded", "amber"),
-        kpi("Exact cache hits", f_int(logged_cache_hits),
-            f"{cache_stats['entries']:,} cached answers · {cache_stats['hits']:,} lookups" if cache_stats["enabled"]
-            else "cache disabled", "blue"),
-        kpi("Escalations", f_int(escalations), "after a failed check or error", "blue"),
-    ])
+    # Exact replica of the reference "Live route map" card (carbon-cascade.html),
+    # with the reference copy and live numbers from the routing log. Kept as one
+    # unbroken line of markup: a blank line would end the raw-HTML block in
+    # markdown and the rest of the SVG would render as a code block.
+    route_svg = (
+        '<aside class="route-card" aria-label="Live routing map">'
+        '<div class="route-head">'
+        '<span class="micro">Live route map</span>'
+        f'<span class="route-count"><i aria-hidden="true"></i>{n:,} requests</span>'
+        '</div>'
+        f'<svg class="route-svg" viewBox="0 0 480 330" role="img" aria-label="Routing map: {n:,} requests, {local:,} to local Qwen and {cloud:,} to cloud Gemini">'
+        '<defs><pattern id="ccDots" width="20" height="20" patternUnits="userSpaceOnUse">'
+        '<circle cx="1" cy="1" r="1" class="grid-dot"/></pattern></defs>'
+        '<rect width="480" height="330" fill="url(#ccDots)"/>'
+        '<rect x="8" y="137" width="76" height="56" rx="9" class="node-fill"/>'
+        '<text x="46" y="160" text-anchor="middle" class="node-title">PROMPT</text>'
+        '<text x="46" y="177" text-anchor="middle" class="node-name" style="font-size:12px">Inbound</text>'
+        '<path d="M84 165H146" class="flow"/><path d="M84 165H146" class="flow-dash"/>'
+        '<text x="115" y="156" text-anchor="middle" class="path-label">CLASSIFY</text>'
+        '<rect x="146" y="117" width="104" height="96" rx="14" class="node-dark"/>'
+        '<text x="198" y="164" text-anchor="middle" class="router-label">CC</text>'
+        '<text x="198" y="181" text-anchor="middle" class="router-sub">ROUTER</text>'
+        '<circle cx="238" cy="129" r="4" fill="var(--lime)"/>'
+        '<path d="M250 149C300 149 300 94 342 94" class="flow"/>'
+        '<path d="M250 149C300 149 300 94 342 94" class="flow-dash"/>'
+        '<text x="298" y="137" text-anchor="middle" class="path-label">DEFAULT</text>'
+        '<path d="M250 181C300 181 300 236 342 236" class="flow"/>'
+        '<path d="M250 181C300 181 300 236 342 236" class="flow-dash"/>'
+        '<text x="298" y="213" text-anchor="middle" class="path-label">EXPLICIT</text>'
+        '<circle cx="342" cy="94" r="3.5" class="end-local"/>'
+        '<circle cx="342" cy="236" r="3.5" class="end-cloud"/>'
+        '<rect x="342" y="60" width="126" height="68" rx="10" class="node-fill"/>'
+        '<text x="358" y="82" class="node-title">LOCAL</text>'
+        '<text x="358" y="101" class="node-name">Qwen 2.5</text>'
+        f'<text x="358" y="117" class="node-meta">{local:,} req<tspan class="meta-extra"> &middot; {html.escape(f_sig(energy, " Wh"))}</tspan></text>'
+        '<rect x="342" y="202" width="126" height="68" rx="10" class="node-fill"/>'
+        '<text x="358" y="224" class="node-title">CLOUD</text>'
+        '<text x="358" y="243" class="node-name">Gemini</text>'
+        f'<text x="358" y="259" class="node-meta">{cloud:,} req<tspan class="meta-extra"> &middot; API</tspan></text>'
+        '</svg>'
+        '<div class="route-foot">'
+        '<span class="micro">On-device</span>'
+        f'<div class="mini-track"><i style="width:{local_w:.1f}%"></i></div>'
+        '</div>'
+        '</aside>'
+    )
 
-    sf.coverage_bars(df)
+    def metric_value(value: str) -> str:
+        for unit in (" Wh", " g"):
+            if value.endswith(unit):
+                return (f'{html.escape(value[:-len(unit)])}'
+                        f'<span class="unit">{html.escape(unit.strip())}</span>')
+        return html.escape(value)
 
+    # Real comparison only: latest calendar day with rows vs the day before it.
+    per_day = (
+        df.dropna(subset=["ts"])["ts"].dt.date.value_counts().sort_index(ascending=False)
+        if not df.empty and df["ts"].notna().any() else None
+    )
+    delta_pct = None
+    if per_day is not None and len(per_day) >= 2 and per_day.iloc[1]:
+        delta_pct = (per_day.iloc[0] - per_day.iloc[1]) / per_day.iloc[1] * 100
+    if delta_pct is None:
+        total_foot = f'latest batch &middot; {html.escape(latest_txt)}'
+    else:
+        arrow = "↑" if delta_pct >= 0 else "↓"
+        total_foot = (f'<span class="delta">{arrow} {abs(delta_pct):.1f}%</span> '
+                      'vs previous batch')
+
+    # st.html sanitizes with DOMPurify's HTML profile, which strips <svg>.
+    # Use markdown's raw HTML path so the route-map SVG and its animation render.
+    st.markdown(
+        '<section class="hero" aria-labelledby="playground-title">'
+        '<div class="hero-grid">'
+        '<div class="hero-copy">'
+        '<p class="kicker micro"><span class="pulse" aria-hidden="true"></span>Local-first inference</p>'
+        '<h1 class="hero-title" id="playground-title">Intelligent AI routing for a <em>greener tomorrow.</em></h1>'
+        '<p class="hero-lede">By default, Carbon Cascade starts every prompt on local Qwen, records its complexity, and measures the GPU energy it uses. Routing is carbon-aware: the grid factor is fetched live when a provider is reachable (and labelled with its zone and time), then recorded with the decision; a high-carbon grid keeps inference local. Cloud Gemini is available only as an explicit choice — never automatic.</p>'
+        '<div class="hero-actions"><a class="btn primary" href="#playground">Run a prompt'
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">'
+        '<path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg></a>'
+        '<a class="btn ghost" href="#telemetry">See supporting telemetry</a></div>'
+        f'<p class="hero-note">{local:,} of {known:,} routed requests stayed on-device &middot; '
+        f'<b>{html.escape(f_sig(energy, " Wh"))}</b> measured &middot; snapshot {html.escape(sf.refreshed_label())}</p>'
+        '</div>'
+        + route_svg +
+        '</div>'
+        '<div class="steps" aria-label="How routing works">'
+        '<div class="step"><span class="step-num">01</span><div><b>Classify</b><p>Structural heuristic: length, sentences, code markers, technical terms.</p></div></div>'
+        '<div class="step"><span class="step-num">02</span><div><b>Route</b><p>Runs local-first. Cloud is manual; failed local checks fall back to the demo responder.</p></div></div>'
+        '<div class="step"><span class="step-num">03</span><div><b>Measure</b><p>Record latency, measured GPU energy and CO<sub>2</sub>e for every request.</p></div></div>'
+        '</div>'
+        '</section>'
+
+        '<section class="metrics" aria-label="Key metrics">'
+        '<div class="metric lead"><span class="micro">Local inference</span>'
+        f'<div class="metric-value{" na" if pd.isna(local_pct) else ""}">{html.escape(f_pct(local_pct))}</div>'
+        f'<div class="metric-foot">{local:,} of {known:,} requests served on-device</div>'
+        f'<div class="spark" aria-hidden="true"><i class="local" style="width:{local_w:.1f}%"></i>'
+        f'<i class="cloud" style="width:{cloud_w:.1f}%"></i></div></div>'
+        '<div class="metric"><span class="micro">Total requests</span>'
+        f'<div class="metric-value">{n:,}</div>'
+        f'<div class="metric-foot">{total_foot}</div></div>'
+        '<div class="metric"><span class="micro">Cloud inference</span>'
+        f'<div class="metric-value{" na" if pd.isna(cloud_pct) else ""}">{html.escape(f_pct(cloud_pct))}</div>'
+        f'<div class="metric-foot">{cloud:,} on Gemini</div></div>'
+        '<div class="metric"><span class="micro">Measured GPU energy</span>'
+        f'<div class="metric-value{" na" if pd.isna(energy) else ""}">{metric_value(f_sig(energy, " Wh"))}</div>'
+        f'<div class="metric-foot">{measured:,} real measurements</div></div>'
+        '<div class="metric"><span class="micro">CO<sub>2</sub>e recorded</span>'
+        f'<div class="metric-value{" na" if pd.isna(co2e) else ""}">{metric_value(f_sig(co2e, " g"))}</div>'
+        f'<div class="metric-foot">Grid {html.escape(factor_txt)}</div></div>'
+        '</section>',
+        unsafe_allow_html=True,
+    )
+
+    st.html('<div class="anchor" id="playground"></div>')
+    page_playground(embedded=True, df=df)
+
+    st.html('<div class="anchor" id="telemetry"></div>')
+    # Reference-style telemetry cards
+    latest_txt = latest_label(df)
+    local_t, cloud_t, known_t = local_share(df)
+    local_pct = local_t / known_t * 100 if known_t else np.nan
+    cloud_pct = cloud_t / known_t * 100 if known_t else np.nan
+    local, cloud, known = local_t, cloud_t, known_t
+    buckets = None
+    bucket_fmt = "%a %d"
+    if n and df["ts"].notna().any():
+        d_ts = df.dropna(subset=["ts"]).copy()
+        bucket_fmt = "%H:%M" if _short_span(d_ts) else "%a %d"
+        d_ts["bucket"] = time_bucket(d_ts)
+        buckets = (d_ts.groupby(["bucket", "tier"]).size()
+                    .unstack(fill_value=0)
+                    .reindex(columns=[LOCAL, CLOUD], fill_value=0)
+                    .tail(14))
+
+    def width(v: float) -> float:
+        return 0.0 if pd.isna(v) else max(0.0, min(100.0, float(v)))
+
+    labels, bars_svg, peak = [], "", 1.0
+    if buckets is not None and not buckets.empty:
+        peak = max(1.0, float(buckets.sum(axis=1).max()))
+        items = list(buckets.iterrows())
+        n_b = len(items)
+        chart_l, chart_r, chart_b, chart_t = 34, 406, 196, 24
+        usable_w = chart_r - chart_l
+        gap = 18 if n_b > 1 else 0
+        bar_w = min(52, max(24, (usable_w - gap * (n_b - 1)) / max(n_b, 1)))
+        total_w = bar_w * n_b + gap * (n_b - 1)
+        start_x = chart_l + (usable_w - total_w) / 2
+        for i, (ts, row) in enumerate(items):
+            lv, cv = float(row.get(LOCAL, 0)), float(row.get(CLOUD, 0))
+            total = lv + cv
+            lh = (lv / peak) * (chart_b - chart_t)
+            ch = (cv / peak) * (chart_b - chart_t)
+            x = start_x + i * (bar_w + gap)
+            ly = chart_b - lh
+            cy = chart_b - lh - ch
+            label = ts.strftime(bucket_fmt)
+            labels.append(label)
+            bars_svg += (
+                f'<rect class="bar-local" x="{x:.1f}" y="{ly:.1f}" width="{bar_w:.1f}" height="{lh:.1f}"><title>{html.escape(label)} - {int(lv)} local requests</title></rect>'
+                f'<rect class="bar-cloud" x="{x:.1f}" y="{cy:.1f}" width="{bar_w:.1f}" height="{max(0,ch):.1f}" rx="4"><title>{html.escape(label)} - {int(cv)} cloud requests</title></rect>'
+                f'<text class="bar-total" x="{x + bar_w/2:.1f}" y="{max(14, cy - 8):.1f}" text-anchor="middle">{int(total)}</text>'
+            )
+    if not bars_svg:
+        labels = ["No rows"]
+        bars_svg = '<text class="axis-text" x="220" y="110" text-anchor="middle">No requests yet</text>'
+
+    x_svg = ""
+    if labels and labels != ["No rows"]:
+        items_n = len(labels)
+        chart_l, chart_r = 34, 406
+        usable_w = chart_r - chart_l
+        gap = 18 if items_n > 1 else 0
+        bar_w = min(52, max(24, (usable_w - gap * (items_n - 1)) / max(items_n, 1)))
+        total_w = bar_w * items_n + gap * (items_n - 1)
+        start_x = chart_l + (usable_w - total_w) / 2
+        x_positions = [start_x + i * (bar_w + gap) + bar_w / 2 for i in range(items_n)]
+        x_labels = labels if len(labels) <= 8 else [labels[0], labels[len(labels)//2], labels[-1]]
+        for lbl in x_labels:
+            if lbl in labels:
+                xi = labels.index(lbl)
+                x_svg += f'<text x="{x_positions[xi]:.1f}" y="222">{html.escape(lbl)}</text>'
+    if not x_svg:
+        x_svg = '<text x="220" y="222">No rows</text>'
+
+    y_top = math.ceil(peak)
+    y_mid = round(y_top / 2)
+    y_svg = f'<text x="26" y="27">{y_top}</text><text x="26" y="70">{max(y_mid,0)}</text><text x="26" y="113">{round(y_top/4)}</text><text x="26" y="156">{round(y_top/8) if y_top>7 else 0}</text><text x="26" y="199">0</text>'
+    range_label = latest_txt
+
+    donut_c = 2 * math.pi * 64
+    donut_local = width(local_pct) / 100 * donut_c
+    donut_cloud = width(cloud_pct) / 100 * donut_c
+    other_pct_v = 100 - local_pct - cloud_pct if known and pd.notna(local_pct) else np.nan
+
+    classified = int((df["complexity_n"] != "Unknown").sum()) if n else 0
+    routed = int(df["tier"].isin([LOCAL, CLOUD]).sum()) if n else 0
+    completed = int(df["status_n"].isin(SUCCESS_STATUSES).sum()) if n else 0
+    journey = [("Received", n, ""), ("Classified", classified, ""), ("Routed", routed, ""), ("Completed", completed, " incomplete" if completed < n else "")]
+    journey_html = "".join(
+        f'<div class="journey-row{kind}"><span class="j-label"><i class="j-dot" aria-hidden="true"></i>{html.escape(label)}</span>'
+        f'<b>{value:,}</b><span class="j-track" aria-hidden="true"><i style="width:{(value / n * 100) if n else 0:.1f}%"></i></span></div>'
+        for label, value, kind in journey
+    )
+
+    st.markdown(
+        '<section class="telemetry" aria-labelledby="telemetry-title">'
+        '<div class="telemetry-head"><div>'
+        '<span class="micro">01 / Telemetry</span>'
+        f'<h2 id="telemetry-title">Where the last {n:,} prompts went.</h2>'
+        '<p>After the Playground demo, this snapshot shows how requests were routed and measured. Energy is read from the local GPU when available; cloud emissions use the configured grid factor when recorded.</p></div>'
+        f'<div class="telemetry-meta"><span class="meta-dot" aria-hidden="true"></span>Snapshot {html.escape(sf.refreshed_label())}<br>{html.escape(latest_txt)}</div></div>'
+        '<div class="charts-grid">'
+
+        '<article class="chart-card span-5"><div class="chart-head"><div>'
+        '<div class="card-title" role="heading" aria-level="3">Requests by model</div><p>Stacked totals per batch</p></div>'
+        f'<span class="chart-badge">{html.escape("Hourly" if bucket_fmt == "%H:%M" else "Daily")}</span></div>'
+        f'<svg class="chart-svg" viewBox="0 0 420 250" role="img" aria-label="Stacked request counts by local and cloud model">'
+        '<g class="grid-line"><line x1="34" y1="24" x2="406" y2="24"/><line x1="34" y1="67" x2="406" y2="67"/><line x1="34" y1="110" x2="406" y2="110"/><line x1="34" y1="153" x2="406" y2="153"/></g>'
+        '<line x1="34" y1="196" x2="406" y2="196" class="baseline"/>'
+        f'<g class="axis-text" text-anchor="end">{y_svg}</g>{bars_svg}<g class="axis-text" text-anchor="middle">{x_svg}</g></svg>'
+        '<div class="legend"><span><i style="background:var(--data-local)"></i>Local Qwen</span><span><i style="background:var(--data-cloud)"></i>Cloud Gemini</span>'
+        f'<span class="legend-total">{n:,} total</span></div></article>'
+
+        '<article class="chart-card span-4"><div class="chart-head"><div>'
+        '<div class="card-title" role="heading" aria-level="3">Routing split</div><p>Share of all requests</p></div>'
+        '<span class="chart-badge">All time</span></div><div class="split-body">'
+        f'<svg class="donut" viewBox="0 0 200 200" role="img" aria-label="Donut chart: {html.escape(f_pct(local_pct))} local, {html.escape(f_pct(cloud_pct))} cloud">'
+        '<circle cx="100" cy="100" r="64" fill="none" stroke="var(--track)" stroke-width="12"/>'
+        f'<g transform="rotate(-90 100 100)"><circle cx="100" cy="100" r="64" fill="none" stroke="var(--data-local)" stroke-width="12" stroke-dasharray="{donut_local:.1f} {donut_c:.1f}"/>'
+        f'<circle cx="100" cy="100" r="64" fill="none" stroke="var(--data-cloud)" stroke-width="12" stroke-dasharray="{donut_cloud:.1f} {donut_c:.1f}" stroke-dashoffset="{-donut_local:.1f}"/></g>'
+        f'<text class="donut-value" x="100" y="100">{html.escape(f_pct(local_pct))}</text><text class="donut-label" x="100" y="117">LOCAL</text></svg>'
+        '<div class="split-legend">'
+        f'<div class="split-row"><i style="background:var(--data-local)"></i><div><span class="name">Local Qwen</span><small>{local:,} requests</small></div><b>{html.escape(f_pct(local_pct))}</b></div>'
+        f'<div class="split-row"><i style="background:var(--data-cloud)"></i><div><span class="name">Cloud Gemini</span><small>{cloud:,} requests</small></div><b>{html.escape(f_pct(cloud_pct))}</b></div>'
+        f'<div class="split-row"><i style="background:var(--data-other)"></i><div><span class="name">Other</span><small>{max(0, known-local-cloud):,} requests</small></div><b>{html.escape(f_pct(other_pct_v))}</b></div>'
+        '</div></div>'
+        f'<div class="split-foot"><span>Window</span><b>{html.escape(range_label)}</b></div></article>'
+
+        '<article class="chart-card span-3"><div class="chart-head"><div>'
+        '<div class="card-title" role="heading" aria-level="3">Request journey</div><p>Receipt to response</p></div><span class="chart-badge">Last batch</span></div>'
+        f'<div class="journey">{journey_html}</div><div class="journey-foot"><span>Completion</span><b>Completed {completed:,}</b></div></article>'
+        '</div></section>',
+        unsafe_allow_html=True,
+    )
+
+    co2e = df["co2e_g"].sum(min_count=1)
+
+    # Summary signals and measurement coverage removed per request.
     section("Latency by provider", "Real inference only — demo, cache and failed rows are excluded.")
     provider_rows = []
     for provider, group in df.groupby(_lower(df["provider"]).replace("", "unknown")):
@@ -2054,55 +2792,11 @@ def page_overview(df: pd.DataFrame) -> None:
     else:
         empty_state("No completed inference calls with a recorded latency yet.")
 
-    if df["ts"].notna().any():
-        d = df.dropna(subset=["ts"]).copy()
-        d["bucket"] = time_bucket(d)
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            section("Requests over time", "Stacked by the model that handled the request.")
-            g = d.groupby(["bucket", "tier"]).size().reset_index(name="requests")
-            fig = px.bar(g, x="bucket", y="requests", color="tier", color_discrete_map=TIER_COLORS)
-            fig.update_layout(barmode="stack", xaxis_title=None, yaxis_title="Requests")
-            show_chart(style_fig(fig, 340), alt="Requests over time, stacked by model")
-        with c2:
-            section("Where inference ran")
-            counts = df["tier"].value_counts().reindex([LOCAL, CLOUD, UNKNOWN]).dropna()
-            total = int(counts.sum())
-            share_rows = []
-            for tier, n in counts.items():
-                pct = n / total * 100 if total else np.nan
-                kind = "local" if tier == LOCAL else "cloud" if tier == CLOUD else "other"
-                share_rows.append(
-                    f'<div class="share-row"><span>{html.escape(str(tier))}</span>'
-                    f'<div class="share-bar"><i class="{kind}" '
-                    f'style="width:{0 if pd.isna(pct) else pct:.1f}%"></i></div>'
-                    f'<b>{f_pct(pct)}</b></div>'
-                )
-            st.markdown(
-                '<div class="share-panel">' + "".join(share_rows) + "</div>",
-                unsafe_allow_html=True,
-            )
-
-        section("Latency over time", "Median latency of real inference calls per time bucket.")
-        ok = d.copy()
-        ok["real_latency"] = inference_latency(ok)
-        ok = ok[ok["real_latency"].notna()]
-        if ok.empty:
-            empty_state("No real inference latency values have been recorded yet.")
-        else:
-            g = ok.groupby(["bucket", "tier"])["real_latency"].median().reset_index()
-            fig = px.line(g, x="bucket", y="real_latency", color="tier", markers=True,
-                          color_discrete_map=TIER_COLORS)
-            fig.update_layout(xaxis_title=None, yaxis_title="Latency (ms)")
-            show_chart(style_fig(fig, 320), alt="Median inference latency over time by model")
-    else:
-        note("Timestamps are missing or unreadable, so time-series charts are hidden.", "warn")
-
     methodology_note()
 
-
 def routing_flow(df: pd.DataFrame) -> str:
-    cnt = lambda mask: f"{int(mask.sum()):,}"
+    def cnt(mask):
+        return f"{int(mask.sum()):,}"
     tier, st_n = df["tier"], df["status_n"]
     stages = [
         ("User prompt", [("Received", cnt(pd.Series(True, index=df.index)), "ink")]),
@@ -2114,6 +2808,10 @@ def routing_flow(df: pd.DataFrame) -> str:
         ("Routing decision", [
             ("Local Qwen", cnt(tier == LOCAL), "green"),
             ("Cloud Gemini", cnt(tier == CLOUD), "blue"),
+        ]),
+        ("Carbon-aware signal", [
+            ("Grid factor recorded (all >=300 g/kWh)", cnt(df["grid_intensity"].notna()), "green"),
+            ("No grid factor recorded", cnt(df["grid_intensity"].isna()), "grey"),
         ]),
         ("Inference", [
             ("Completed", cnt(st_n.isin(SUCCESS_STATUSES)), "green"),
@@ -2137,17 +2835,16 @@ def routing_flow(df: pd.DataFrame) -> str:
             for label, value, tone in rows
         )
         parts.append(f'<div class="stage"><h2>{title}</h2>{body}</div>')
-    return '<div class="flow">' + "".join(parts) + "</div>"
-
+    return '<div class="routing-flow">' + "".join(parts) + "</div>"
 
 def routing_sankey(df: pd.DataFrame) -> go.Figure:
     d = df.copy()
     d["a"] = "Prompt: " + d["complexity_n"]
     d["b"] = "Route: " + d["tier"]
-    d["o"] = "Result: " + pd.Series(
+    d["o"] = pd.Series(
         np.select(
             [d["status_n"] == FAILED_STATUS, d["escalated_b"], d["status_n"] == "Fallback"],
-            ["Failed", "Escalated to Gemini", "Fallback used"],
+            ["Failed", "Escalated", "Fallback"],
             default="Completed",
         ),
         index=d.index,
@@ -2164,18 +2861,19 @@ def routing_sankey(df: pd.DataFrame) -> go.Figure:
             return COMPLEXITY_COLORS.get(name[8:], C["grey"])
         if name.startswith("Route: "):
             return TIER_COLORS.get(name[7:], C["grey"])
-        return {"Failed": C["red"], "Escalated to Gemini": C["amber"],
-                "Fallback used": C["amber"]}.get(name[8:], C["green"])
+        return {"Failed": C["red"], "Escalated": C["amber"],
+                "Fallback": C["amber"]}.get(name, C["green"])
 
     fig = go.Figure(go.Sankey(
         arrangement="snap",
-        node=dict(label=nodes, color=[color(n) for n in nodes], pad=18, thickness=16,
+        node=dict(label=nodes, color=[color(n) for n in nodes], pad=28, thickness=14,
                   line=dict(color=C["bg"], width=1)),
         link=dict(source=[idx[s] for s in links["s"]], target=[idx[t] for t in links["t"]],
                   value=list(links["v"]), color=[rgba(color(s), 0.35) for s in links["s"]]),
     ))
-    return style_fig(fig, 420)
-
+    fig = style_fig(fig, 460)
+    fig.update_layout(margin=dict(l=20, r=90, t=24, b=28))
+    return fig
 
 def page_routing(df: pd.DataFrame) -> None:
     page_header("Routing intelligence", "How each prompt is classified, routed, checked and finished.")
@@ -2198,15 +2896,28 @@ def page_routing(df: pd.DataFrame) -> None:
     show_chart(routing_sankey(df),
                alt="Request journey from prompt through routing, inference, quality checks, and response")
 
+    g = df.groupby(["complexity_n", "tier"]).size()
+    present_complexities = {level for level, _ in g.index}
+    complexity_labels = [label for label in COMPLEXITY_ORDER if label in present_complexities]
+    complexity_labels.extend(sorted(present_complexities - set(complexity_labels)))
+    tier_names = [tier for tier in (LOCAL, CLOUD, UNKNOWN) if any(t == tier for _, t in g.index)]
+    tier_css = {LOCAL: "bar-local", CLOUD: "bar-cloud", UNKNOWN: "bar-unrated"}
+    complexity_series = [
+        (tier, [int(g.get((label, tier), 0)) for label in complexity_labels], tier_css[tier])
+        for tier in tier_names
+    ]
     c1, c2 = st.columns(2)
     with c1:
-        section("Complexity by destination")
-        g = df.groupby(["complexity_n", "tier"]).size().reset_index(name="requests")
-        fig = px.bar(g, x="complexity_n", y="requests", color="tier", barmode="group",
-                     color_discrete_map=TIER_COLORS,
-                     category_orders={"complexity_n": COMPLEXITY_ORDER})
-        fig.update_layout(xaxis_title=None, yaxis_title="Requests")
-        show_chart(style_fig(fig, 340), alt="Complexity counts by destination")
+        st.markdown(
+            '<section class="charts-grid benchmark-charts">'
+            + grouped_bar_card(
+                complexity_labels, complexity_series,
+                "Complexity by destination", "Logged requests by destination tier",
+                f_int, "All time", "grouped by tier", 12,
+            )
+            + '</section>',
+            unsafe_allow_html=True,
+        )
     with c2:
         section("Most common routing reasons")
         reasons = df["routing_reason"].dropna().astype(str).str.slice(0, 70).value_counts().head(10)
@@ -2217,7 +2928,6 @@ def page_routing(df: pd.DataFrame) -> None:
                                    marker_color=C["cyan"]))
             fig.update_layout(xaxis_title="Requests")
             show_chart(style_fig(fig, 340), alt="Most common routing reasons")
-
 
 def page_energy(df: pd.DataFrame) -> None:
     page_header("Energy analytics", "Measured GPU energy for local inference, and recorded CO₂e.")
@@ -2297,7 +3007,6 @@ def page_energy(df: pd.DataFrame) -> None:
     methods.columns = ["Measurement method", "Value type", "Requests", "Energy"]
     show_table(methods, alt="Measurement methods and recorded energy values")
 
-
 def page_models(df: pd.DataFrame) -> None:
     page_header("Model comparison", "Qwen 2.5 1.5B running locally versus Gemini cloud records.")
     if df.empty:
@@ -2306,37 +3015,66 @@ def page_models(df: pd.DataFrame) -> None:
     if not groups:
         return empty_state("No request could be matched to Qwen or Gemini from its provider or model fields.")
 
-    section("Side by side")
-    show_table(metrics_table(groups), hide_index=False, alt="Local and cloud model comparison")
+    st.markdown(model_verdict_html(groups), unsafe_allow_html=True)
+
+    section("Side by side", "Every recorded metric, with the difference called out instead of left to the eye.")
+    st.markdown(model_diff_table_html(groups), unsafe_allow_html=True)
 
     names = list(groups)
-    colors = [TIER_COLORS[n] for n in names]
-    c1, c2 = st.columns(2)
-    with c1:
-        bar_or_na(names, [groups[n]["avg_latency"] for n in names], "Average latency (ms)",
-                  lambda v: f_num(v, 0), colors)
-    with c2:
-        bar_or_na(names, [groups[n]["energy_avg"] for n in names],
-                  "GPU energy per request (Wh, measured only)", f_sig, colors)
-    c3, c4 = st.columns(2)
-    with c3:
-        bar_or_na(names, [groups[n]["requests"] for n in names], "Requests handled", f_int, colors)
-    with c4:
-        bar_or_na(names, [groups[n]["failure_rate"] for n in names], "Failure rate (%)", f_pct, colors)
+    tier_cards = {LOCAL: "bar-local", CLOUD: "bar-cloud", UNKNOWN: "bar-unrated"}
+    tier_classes = [tier_cards[n] for n in names]
+    model_cards = "".join([
+        benchmark_bar_card(
+            names, [groups[n]["avg_latency"] for n in names],
+            "Average latency (ms)", "Real inference calls only",
+            lambda v: f_num(v, 0, " ms"), "All time", "lower is better", 6,
+            tier_classes,
+        ),
+        benchmark_bar_card(
+            names, [groups[n]["energy_avg"] for n in names],
+            "GPU energy per request (Wh)", "Measured rows only",
+            f_sig, "All time", "lower is better", 6,
+            tier_classes,
+        ),
+        benchmark_bar_card(
+            names, [groups[n]["requests"] for n in names],
+            "Requests handled", "All logged requests",
+            f_int, "All time", "", 6,
+            tier_classes,
+        ),
+        benchmark_bar_card(
+            names, [groups[n]["failure_rate"] for n in names],
+            "Failure rate (%)", "Known statuses only",
+            f_pct, "All time", "lower is better", 6,
+            tier_classes,
+        ),
+    ])
+    st.markdown(
+        f'<section class="charts-grid benchmark-charts">{model_cards}</section>',
+        unsafe_allow_html=True,
+    )
 
     c5, c6 = st.columns(2)
     with c5:
-        fig = go.Figure([
-            go.Bar(name="Passed", x=names, y=[groups[n]["q_pass"] for n in names], marker_color=C["green"]),
-            go.Bar(name="Failed", x=names, y=[groups[n]["q_fail"] for n in names], marker_color=C["red"]),
-            go.Bar(name="Not evaluated", x=names, y=[groups[n]["q_na"] for n in names], marker_color=C["grey"]),
-        ])
-        fig.update_layout(barmode="stack", yaxis_title="Requests")
-        show_chart(style_fig(fig, 320, "Quality-check results"))
+        quality_series = [
+            ("Passed", [groups[n]["q_pass"] for n in names], "bar-pass"),
+            ("Failed", [groups[n]["q_fail"] for n in names], "bar-fail"),
+            ("Not evaluated", [groups[n]["q_na"] for n in names], "bar-unrated"),
+        ]
+        st.markdown(
+            '<section class="charts-grid benchmark-charts">'
+            + grouped_bar_card(
+                names, quality_series,
+                "Quality-check results", "Pass, fail and not-evaluated counts",
+                f_int, "All time", "stacked totals", 12, True,
+            )
+            + '</section>',
+            unsafe_allow_html=True,
+        )
     with c6:
         lat = df[(df["status_n"] != FAILED_STATUS) & df["latency_ms"].notna() & df["tier"].isin(names)]
         if lat.empty:
-            note("<b>Latency distribution</b><br>N/A - no latency values recorded.")
+            note_html("<b>Latency distribution</b><br>N/A - no latency values recorded.")
         else:
             fig = px.box(lat, x="tier", y="latency_ms", color="tier", color_discrete_map=TIER_COLORS)
             fig.update_layout(showlegend=False, xaxis_title=None, yaxis_title="ms")
@@ -2370,7 +3108,6 @@ def page_models(df: pd.DataFrame) -> None:
     note("Gemini is never called automatically. It is an explicit Playground choice and "
          "only works when both GEMINI_API_KEY and GEMINI_MODEL are configured.")
 
-
 def log_table(d: pd.DataFrame, *, show_prompt: bool = True) -> pd.DataFrame:
     def cell(v, fmt):
         return "N/A" if pd.isna(v) else fmt(v)
@@ -2397,38 +3134,58 @@ def log_table(d: pd.DataFrame, *, show_prompt: bool = True) -> pd.DataFrame:
         "Request status": d["status_n"],
     })
 
-
 def page_logs(df: pd.DataFrame) -> None:
     page_header("Live inference logs", "Recent requests straight from the database. Use Refresh data above to reload.")
     if df.empty:
         return empty_state("No requests have been logged.")
 
+    tier_opts = sorted(df["tier"].unique())
+    comp_opts = [c for c in COMPLEXITY_ORDER if c in set(df["complexity_n"])]
+    stat_opts = sorted(df["status_n"].unique())
+
+    r1, _r2 = st.columns([1, 5])
+    with r1:
+        if st.button("Reset filters", key="log_reset", icon=":material/filter_alt_off:", width="stretch"):
+            for k in ["log_tier", "log_comp", "log_stat", "log_date"]:
+                st.session_state.pop(k, None)
+            st.rerun()
+
     f1, f2, f3, f4 = st.columns(4)
-    providers = f1.multiselect("Destination", sorted(df["tier"].unique()), default=sorted(df["tier"].unique()))
-    complexities = f2.multiselect("Complexity", [c for c in COMPLEXITY_ORDER if c in set(df["complexity_n"])],
-                                  default=[c for c in COMPLEXITY_ORDER if c in set(df["complexity_n"])])
-    statuses = f3.multiselect("Request status", sorted(df["status_n"].unique()),
-                              default=sorted(df["status_n"].unique()))
+    providers = f1.multiselect("Destination", tier_opts, default=tier_opts, key="log_tier")
+    complexities = f2.multiselect("Complexity", comp_opts, default=comp_opts, key="log_comp")
+    statuses = f3.multiselect("Request status", stat_opts, default=stat_opts, key="log_stat")
     mask = df["tier"].isin(providers) & df["complexity_n"].isin(complexities) & df["status_n"].isin(statuses)
+    active = []
+    if set(providers) != set(tier_opts):
+        active.append("Destination")
+    if set(complexities) != set(comp_opts):
+        active.append("Complexity")
+    if set(statuses) != set(stat_opts):
+        active.append("Status")
 
     if df["ts"].notna().any():
         lo, hi = df["ts"].min().date(), df["ts"].max().date()
-        rng = f4.date_input("Date range", value=(lo, hi), min_value=lo, max_value=hi)
+        rng = f4.date_input("Date range", value=(lo, hi), min_value=lo, max_value=hi, key="log_date")
         if isinstance(rng, (tuple, list)) and len(rng) == 2 and (rng[0] > lo or rng[1] < hi):
             day = df["ts"].dt.date
             mask &= (day >= rng[0]) & (day <= rng[1])
+            active.append("Date range")
     view = df[mask].sort_values(["ts", "row_id"], ascending=False, na_position="last")
+    if active:
+        st.caption("Active filters: " + ", ".join(active))
 
     kpi_row([
         kpi("Matching requests", f_int(len(view)), f"of {len(df):,} loaded", "cyan"),
         kpi("Succeeded", f_int(view["status_n"].isin(SUCCESS_STATUSES).sum()), "", "green"),
         kpi("Fallback or escalated", f_int(view["status_n"].isin(["Fallback", "Escalated"]).sum()), "", "amber"),
         kpi("Failed", f_int((view["status_n"] == FAILED_STATUS).sum()), "", "red"),
+        kpi("Unavailable", f_int((view["status_n"] == "Unknown").sum()), "no recorded status", "grey"),
     ])
 
     section("Requests", "Successful, fallback or escalated, failed, and unavailable measurements")
     if view.empty:
-        empty_state("No requests match these filters.")
+        hint = " Try Reset filters or broaden " + ", ".join(active) + "." if active else ""
+        empty_state("No requests match these filters." + hint)
         return
     rows = st.slider("Rows shown", 10, 500, min(100, max(10, len(view))), step=10)
     show_prompt = sf.is_admin()
@@ -2462,108 +3219,110 @@ def page_logs(df: pd.DataFrame) -> None:
                     alt="Quality-check reasons recorded for matching requests",
                 )
 
-
-def page_benchmark(df: pd.DataFrame) -> None:
-    page_header("Benchmark analysis", "Gemini-only baseline versus Carbon Cascade routing.")
-    if df.empty:
-        return empty_state("No requests have been logged.")
-
-    base, cascade = df[df["is_baseline"]], df[~df["is_baseline"]]
-    if base.empty:
-        note("<b>No Gemini-only baseline found.</b> To compare against a baseline, log those runs into "
-             "<code>routing_logs</code> with <code>baseline</code> (or <code>gemini_only</code>) in "
-             "<code>routing_reason</code> or <code>measurement_method</code>. Until then, this page "
-             "shows Carbon Cascade results only and makes no savings claim.", "warn")
-    groups = {"Carbon Cascade": group_metrics(cascade)}
-    if not base.empty:
-        groups = {"Gemini-only baseline": group_metrics(base), **groups}
-
-    proof = groups["Carbon Cascade"]
-    energy_rows = int(cascade["energy_wh"].notna().sum()) if not cascade.empty else 0
-    co2e_rows = int(cascade["co2e_g"].notna().sum()) if not cascade.empty else 0
-    kpi_row([
-        kpi("Real inference calls", f_int(proof["latency_n"]),
-            "demo, cache, failed and zero-latency rows excluded", "green"),
-        kpi("Median latency", f_num(proof["median_latency"], 0, " ms"),
-            f"p95 {f_num(proof['p95_latency'], 0, ' ms')}", "cyan"),
-        kpi("Energy measured", f_int(energy_rows),
-            f"total {f_sig(proof['energy_total'], ' Wh')}", "amber"),
-        kpi("CO₂e recorded", f_int(co2e_rows),
-            f"total {f_sig(proof['co2e_total'], ' g')}", "blue"),
-    ])
-
-    section("Summary")
-    show_table(metrics_table(groups), hide_index=False, alt="Benchmark summary metrics")
-
-    names = list(groups)
-    colors = [C["blue"], C["green"]][-len(names):]
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        bar_or_na(names, [groups[n]["avg_latency"] for n in names], "Average latency (ms)", lambda v: f_num(v, 0), colors)
-    with c2:
-        bar_or_na(names, [groups[n]["pass_rate"] for n in names], "Quality pass rate (%)", f_pct, colors)
-    with c3:
-        bar_or_na(names, [groups[n]["failure_rate"] for n in names], "Failure rate (%)", f_pct, colors)
-    c4, c5 = st.columns(2)
-    with c4:
-        bar_or_na(names, [groups[n]["local_pct"] for n in names], "Requests handled locally (%)", f_pct, colors)
-    with c5:
-        bar_or_na(names, [groups[n]["energy_avg"] for n in names],
-                  "GPU energy per request (Wh, measured only)", f_sig, colors)
-    note("A lower cloud share is not a measured energy or carbon saving. Cloud energy is not measured, "
-         "so this dashboard reports the share of requests kept local and the GPU energy actually "
-         "recorded for them, and stops there.")
-
-    section("Local versus cloud within Carbon Cascade")
-    lc = {n: group_metrics(cascade[cascade["tier"] == n]) for n in (LOCAL, CLOUD) if (cascade["tier"] == n).any()}
-    if lc:
-        show_table(metrics_table(lc), hide_index=False, alt="Local and cloud metrics within Carbon Cascade")
-    else:
-        empty_state("No Carbon Cascade requests could be matched to Qwen or Gemini.")
-
-    section("Export")
-    label = "baseline" if not base.empty else "all available"
-    present = [c for c in EXPECTED_COLS if c not in df.attrs.get("missing", [])]
-    out = pd.concat([df[df["is_baseline"]].assign(group="Gemini-only baseline"),
-                     df[~df["is_baseline"]].assign(group="Carbon Cascade")])[present + ["group"]]
-    if not sf.is_admin() and "prompt" in out.columns:
-        out = out.drop(columns=["prompt"])
-    download_csv(out, "carbon_cascade_benchmark.csv",
-                 f"Download benchmark records (CSV, {len(out):,} rows)")
-    if base.empty:
-        st.caption(f"No baseline rows exist, so the export contains {label} records.")
-
+# Architecture tags are (label, destination) pairs so a repeated label can point
+# to a different, card-specific location. GitHub links use line anchors that
+# open the exact function or section being described.
+ARCH_SOURCE_BASE = f"{REPO_URL}/blob/main/"
 
 ARCH_LAYERS = [
-    ("User interface", ["Streamlit", "Custom CSS"], "Prompts go in; results and analytics come out."),
-    ("Carbon Cascade router", ["Python", "router.py"], "Single entry point for every request."),
-    ("Complexity classifier", ["Python", "router.py"], "Labels each prompt simple, moderate or complex."),
-    ("Routing engine", ["Python", "router.py"],
-     "In the original hybrid design, simple and moderate prompts went local and complex prompts went to Gemini, "
-     "with fallback and escalation. This free deployment keeps every prompt local and uses the demo when no "
-     "worker is available."),
-    ("Qwen local / Gemini cloud", ["Ollama", "Qwen 2.5 1.5B", "Gemini API", "providers.py"],
-     "Local GPU inference in the current deployment; the archived cloud tier used the Gemini API for complex "
-     "and escalated prompts."),
-    ("Quality evaluator", ["Python", "evaluator.py"],
-     "Checks local answers. The hybrid design escalated failures to Gemini; this free deployment uses the "
-     "demo fallback."),
-    ("SQLite database", ["SQLite", "database.py", "gpu_monitor.py", "NVML"],
-     "routing_logs stores latency, GPU energy, CO₂e, routing decisions and failures."),
-    ("Analytics dashboard", ["Streamlit", "Plotly", "Pandas", "dashboard.py"], "Read-only views over routing_logs."),
+    (
+        "User interface",
+        [
+            ("Streamlit", "https://docs.streamlit.io/develop/api-reference/text/st.markdown"),
+            ("Custom CSS", "https://developer.mozilla.org/en-US/docs/Web/CSS/Reference"),
+        ],
+        "Prompts go in; results and analytics come out.",
+    ),
+    (
+        "Carbon Cascade router",
+        [
+            ("Python", "https://docs.python.org/3/tutorial/modules.html"),
+            ("router.py", f"{ARCH_SOURCE_BASE}router.py#L56-L105"),
+        ],
+        "Single entry point for every request.",
+    ),
+    (
+        "Complexity classifier",
+        [
+            ("Python", "https://docs.python.org/3/library/stdtypes.html#string-methods"),
+            ("router.py", f"{ARCH_SOURCE_BASE}router.py#L19-L40"),
+        ],
+        "Labels each prompt simple, moderate or complex.",
+    ),
+    (
+        "Routing engine",
+        [
+            ("Python", "https://docs.python.org/3/tutorial/errors.html#handling-exceptions"),
+            ("router.py", f"{ARCH_SOURCE_BASE}router.py#L63-L105"),
+        ],
+        "In the original hybrid design, simple and moderate prompts went local and complex prompts went to Gemini, "
+        "with fallback and escalation. This free deployment keeps every prompt local and uses the demo when no "
+        "worker is available.",
+    ),
+    (
+        "Qwen local / Gemini cloud",
+        [
+            ("Ollama", "https://docs.ollama.com/"),
+            ("Qwen 2.5 1.5B", "https://ollama.com/library/qwen2.5:1.5b"),
+            ("Gemini API", "https://ai.google.dev/gemini-api/docs/get-started/python"),
+            ("providers.py", f"{ARCH_SOURCE_BASE}providers.py#L38-L104"),
+            ("local_worker.py", f"{ARCH_SOURCE_BASE}local_worker.py#L213-L279"),
+        ],
+        "Local GPU inference in the current deployment; the archived cloud tier used the Gemini API for complex "
+        "and escalated prompts.",
+    ),
+    (
+        "Quality evaluator",
+        [
+            ("Python", "https://docs.python.org/3/library/re.html"),
+            ("evaluator.py", f"{ARCH_SOURCE_BASE}evaluator.py#L10-L41"),
+        ],
+        "Checks local answers. The hybrid design escalated failures to Gemini; this free deployment uses the "
+        "demo fallback.",
+    ),
+    (
+        "SQLite database",
+        [
+            ("SQLite", "https://www.sqlite.org/lang_createtable.html"),
+            ("database.py", f"{ARCH_SOURCE_BASE}database.py#L17-L105"),
+            ("gpu_monitor.py", f"{ARCH_SOURCE_BASE}gpu_monitor.py#L7-L112"),
+            ("NVML", "https://docs.nvidia.com/deploy/nvml-api/"),
+            ("Grid factor", f"{ARCH_SOURCE_BASE}local_worker.py#L37-L50"),
+        ],
+        "routing_logs stores latency, GPU energy, CO₂e, routing decisions and failures.",
+    ),
+    (
+        "Analytics dashboard",
+        [
+            ("Streamlit", "https://docs.streamlit.io/develop/api-reference/charts/st.plotly_chart"),
+            ("Plotly", "https://plotly.com/python/graph-objects/"),
+            ("Pandas", "https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.html"),
+            ("dashboard.py", f"{ARCH_SOURCE_BASE}dashboard.py#L1-L122"),
+            ("README.md", f"{ARCH_SOURCE_BASE}README.md#L32-L42"),
+            ("Verification", f"{ARCH_SOURCE_BASE}README.md#L79-L85"),
+        ],
+        "Read-only views over routing_logs.",
+    ),
 ]
-
 
 def page_architecture(df: pd.DataFrame | None) -> None:
     page_header("System architecture", "From prompt to dashboard, and the technology at each layer.")
+    def tag_markup(label: str, url: str) -> str:
+        text = html.escape(label)
+        return (
+            f'<a class="tag" href="{html.escape(url, quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">'
+            f'{text}</a>'
+        )
+
     parts = []
     for title, tags, text in ARCH_LAYERS:
-        tag_html = "".join(f'<span class="tag">{t}</span>' for t in tags)
+        tag_html = "".join(tag_markup(label, url) for label, url in tags)
         parts.append(f'<div class="layer"><h2>{title}</h2><div>{tag_html}<p>{text}</p></div></div>')
     st.markdown("".join(parts), unsafe_allow_html=True)
 
     section("Design principles")
-    note("<ul>"
+    note_html("<ul>"
          "<li>Analytics views only read from <code>routing_logs</code>. The Playground records completed "
          "local or demo runs through the project's existing logger; Gemini cloud runs are archived "
          "analytics and no paid API is called here.</li>"
@@ -2571,102 +3330,131 @@ def page_architecture(df: pd.DataFrame | None) -> None:
          "<li>Cloud energy and CO₂e are never invented or derived here.</li>"
          "<li>Benchmark comparisons appear only when Gemini-only baseline records exist.</li></ul>")
 
-    sf.faq_section()
-
-    section("Data health", "Which expected columns exist in the connected database and how complete they are.")
-    if df is None or df.empty:
-        return empty_state("Connect a database with logged requests to see column coverage.")
-    missing = df.attrs.get("missing", [])
-    health = pd.DataFrame({
-        "Column": EXPECTED_COLS,
-        "Present": ["No" if c in missing else "Yes" for c in EXPECTED_COLS],
-        "Filled": [("N/A" if c in missing else f"{df[c].notna().mean() * 100:.0f}%") for c in EXPECTED_COLS],
-    })
-    show_table(health, alt="Database column coverage and completeness")
-    if missing:
-        note(f"Missing columns: <b>{html.escape(', '.join(missing))}</b>. Dependent metrics show N/A.", "warn")
-
-
 # --------------------------------------------------------------------------- #
 # App shell
 # --------------------------------------------------------------------------- #
 
 def current_page() -> str:
-    """Read the deep-linked view; fall back to the command center."""
+    """Read the deep-linked view; judge guests stay on the one-screen story."""
+    if sf.is_judge_guest():
+        return "Judge mode"
     return PAGE_BY_SLUG.get(st.query_params.get("view", ""), PAGES[0])
 
-
 def top_nav(page: str, db_path: str, limit: int, repo_url: str) -> None:
-    """Sticky editorial navbar. Every link is a deep link carrying the data source."""
+    """Five-item navbar: Judge, Command center, Proof, Logs, Architecture."""
     carry = sf.carry_params({"db": db_path, "limit": int(limit)})
     home_query = urlencode({"view": PAGE_SLUGS[PAGES[0]], **carry})
-    cta_query = urlencode({"view": PAGE_SLUGS["Live inference logs"], **carry})
+    guest = sf.is_judge_guest()
 
     def nav_link(name: str) -> str:
         query = urlencode({"view": PAGE_SLUGS[name], **carry})
         active = name == page
         cls = "nav-item is-active" if active else "nav-item"
         current = ' aria-current="page"' if active else ""
+        label = NAV_LABELS.get(name, name)
         return (
             f'<a class="{cls}" href="?{query}"{current}>'
-            f'<i aria-hidden="true"></i><span>{html.escape(name)}</span></a>'
+            f'<span>{html.escape(label)}</span></a>'
         )
 
-    links = "".join(nav_link(name) for name in PAGES)
-    cta = f'<a class="nav-cta" href="?{cta_query}">Live logs</a>'
+    if guest:
+        links = nav_link("Judge mode")
+    else:
+        proof_active = page in PROOF_PAGES
+        proof_cls = "nav-proof is-active" if proof_active else "nav-proof"
+        proof = (
+            f'<details class="{proof_cls}">'
+            '<summary aria-label="Proof views"><span>Proof</span>'
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">'
+            '<path d="M6 9l6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg></summary>'
+            '<div class="proof-panel"><nav aria-label="Proof views">'
+            + "".join(nav_link(name) for name in PROOF_PAGES)
+            + '</nav></div></details>'
+        )
+        links = (
+            nav_link("Judge mode")
+            + nav_link("Command center")
+            + proof
+            + nav_link("Live inference logs")
+            + nav_link("System architecture")
+        )
+    mobile_links = (
+        nav_link("Judge mode")
+        if guest else
+        (
+            nav_link("Judge mode")
+            + nav_link("Command center")
+            + "".join(nav_link(name) for name in PROOF_PAGES)
+            + nav_link("Live inference logs")
+            + nav_link("System architecture")
+        )
+    )
+    action_slot = "" if guest else '<span class="head-action-slot" aria-hidden="true"></span>'
     with st.container(key="sitehead"):
         st.html(
             '<header class="site-head">'
+            '<div class="header-main">'
             f'<a class="brand" href="?{home_query}" title="Carbon Cascade home">'
-            '<span class="brand-mark-frame" aria-hidden="true">CC</span>'
+            '<span class="brand-mark-frame" aria-hidden="true">CC<i></i></span>'
             '<span class="brand-copy">'
-            '<span class="brand-title">CARBON CASCADE</span>'
-            '<span class="brand-sub">ROUTING TELEMETRY</span>'
+            '<span class="brand-title">Carbon Cascade</span>'
+            '<span class="brand-sub">Local-first AI routing</span>'
             '</span></a>'
-            f'<nav class="nav" aria-label="Primary views">'
-            '<span class="nav-label" aria-hidden="true">Views</span>'
-            f'{links}{cta}</nav>'
+            f'{action_slot}'
+            '</div>'
+            '<div class="nav-row">'
+            f'<nav class="nav main-nav" aria-label="Primary views">{links}</nav>'
             '<details class="mobile-nav">'
             '<summary class="menu-toggle" title="Toggle navigation" aria-label="Navigation menu">'
-            '<span class="menu-icon" aria-hidden="true">'
-            '<span></span><span></span><span></span></span>'
-            '<span class="menu-label" aria-hidden="true"></span>'
-            '</summary>'
-            '<div class="mobile-panel"><nav class="nav" aria-label="Mobile views">'
-            f'{links}{cta}</nav></div>'
+            '<span class="menu-icon" aria-hidden="true"><span></span><span></span><span></span></span>'
+            '<span class="menu-label" aria-hidden="true"></span></summary>'
+            f'<div class="mobile-panel"><nav class="nav" aria-label="Mobile views">{mobile_links}</nav></div>'
             '</details>'
-            '<div class="head-status"><i></i><b>LIVE</b> / read-only</div>'
-            '<span class="head-action-slot" aria-hidden="true"></span>'
+            '</div>'
             '</header>'
         )
-        with st.container(key="headactions", horizontal=True, vertical_alignment="center"):
-            with st.container(key="navsearch"):
-                sf.search_popover(carry)
-            with st.container(key="navtools"):
-                sf.site_tools(carry, repo_url)
+        if not guest:
+            with st.container(key="headactions", horizontal=True, vertical_alignment="center"):
+                with st.container(key="navtools"):
+                    sf.site_tools(carry, repo_url)
 
+def evidence_bar(df: pd.DataFrame, db_path: str = "") -> None:
+    """Four chips max; provenance goes in one quiet note underneath."""
+    n = len(df)
+    local, cloud, known = local_share(df)
+    local_real = int(inference_latency(df[df["tier"] == LOCAL]).shape[0]) if n else 0
+    cloud_real = int(inference_latency(df[df["tier"] == CLOUD]).shape[0]) if n else 0
+    measured = int(df["energy_wh"].notna().sum()) if n else 0
 
-def context_strip(db_path: str, df: pd.DataFrame) -> None:
-    """One-line context on analytical pages; the full hero stays on the landing page."""
-    latest_txt = latest_label(df)
-    local, _, known = local_share(df)
-    local_pct = local / known * 100 if known else np.nan
+    chips = [
+        ("", f"<b>{n:,}</b> logged rows"),
+        ("", f"<b>{known:,}</b> routed · {local:,} local / {cloud:,} cloud"),
+        ("", f"real calls <b>{local_real:,}</b> local / <b>{cloud_real:,}</b> cloud"),
+    ]
+    if local_real < 5 or cloud_real < 5:
+        chips.append(("warn", "small sample · ratios are directional, not benchmarks"))
+
+    items = "".join(
+        f'<span class="evidence-chip{" " + cls if cls else ""}"><i aria-hidden="true"></i>{text}</span>'
+        for cls, text in chips
+    )
+    source = html.escape(Path(db_path).name if db_path else "no source")
+    note = (
+        f'{source} · {html.escape(latest_label(df))} · '
+        f'{html.escape(sf.refreshed_label())} · {measured:,} measured energy rows · '
+        'counts are logged rows, not assumptions'
+    )
     st.html(
-        '<div class="context-strip" aria-label="Current data selection">'
-        f'<span><i></i><b>{len(df):,}</b> requests</span>'
-        f'<span>source <b>{html.escape(Path(db_path).name if db_path else "no source")}</b></span>'
-        f'<span>latest <b>{html.escape(latest_txt)}</b></span>'
-        f'<span>local <b>{f_pct(local_pct)}</b></span>'
-        f'<span>refreshed <b>{sf.refreshed_label()}</b></span>'
+        '<div class="evidence-bar" role="note" aria-label="Evidence and sample size">'
+        f'{items}'
+        f'<span class="evidence-note">{note}</span>'
         '</div>'
     )
-
 
 def _sync_db_param() -> None:
     value = str(st.session_state.get("db_path_input", ""))[:500]
     if st.query_params.get("db") != value:
         st.query_params["db"] = value
-
 
 def _sync_limit_param() -> None:
     try:
@@ -2676,16 +3464,10 @@ def _sync_limit_param() -> None:
     if st.query_params.get("limit") != value:
         st.query_params["limit"] = value
 
-
 def data_controls(db_path: str, limit: int) -> tuple[str, int]:
     """Utility bar: source, then the actions in the order users reach for them."""
     new_db, new_limit = db_path, int(limit)
     with st.container(key="databar", horizontal=True, vertical_alignment="center"):
-        st.html('<span class="databar-label">Data source</span>')
-        st.html(
-            '<div class="db-chip"><i></i><b>SQLITE</b><span>/</span>'
-            f'{html.escape(Path(db_path).name if db_path else "no source")}</div>'
-        )
         st.html('<div class="databar-spacer"></div>')
         # Data-source controls can change which file is read, so admins only.
         if sf.is_admin():
@@ -2731,7 +3513,6 @@ def data_controls(db_path: str, limit: int) -> tuple[str, int]:
                    "Set CARBON_CASCADE_DB_DIR to allow another folder.")
     return safe_db, int(new_limit)
 
-
 def main() -> None:
     sf.init()
     st.markdown(CSS + sf.FEATURE_CSS + sf.theme_css(), unsafe_allow_html=True)
@@ -2752,21 +3533,24 @@ def main() -> None:
         limit_default = int(params.get("limit") or 20_000)
     except (TypeError, ValueError):
         limit_default = 20_000
-    limit_default = max(100, min(200_000, limit_default))
+    # A viewer can edit ?limit= directly; keep that below the admin ceiling so a
+    # deep link cannot force the app to load and render 200k rows.
+    max_limit = 200_000 if sf.is_admin() else 20_000
+    limit_default = max(100, min(max_limit, limit_default))
 
     top_nav(page, db_default, limit_default, REPO_URL)
-    db_path, limit = data_controls(db_default, limit_default)
-    system_status()
-    if page == PAGES[0]:
-        judge_path()
+    # Judge mode stays clean: no refresh button, database picker or row-limit control.
+    db_path, limit = db_default, limit_default
+    if page != "Judge mode":
+        db_path, limit = data_controls(db_default, limit_default)
     if rejected_db:
         st.warning("That database path is not allowed. Use a SQLite file inside the app folder, "
                    "or set CARBON_CASCADE_DB_DIR.")
 
     df = None
     if not db_path:
-        note("<b>No database found.</b> Set the <code>CARBON_CASCADE_DB</code> environment variable or "
-             "open <b>Data source</b> above and paste the path to your SQLite file. "
+        note_html("<b>No database found.</b> Set the <code>CARBON_CASCADE_DB</code> environment variable or "
+             "open the data source settings above and paste the path to your SQLite file. "
              "It must contain a <code>routing_logs</code> table.", "bad")
     else:
         try:
@@ -2774,47 +3558,70 @@ def main() -> None:
                 df = prepare(load_logs(db_path, limit, st.session_state["refresh_token"]))
             sf.mark_loaded()
         except FileNotFoundError:
-            note(f"<b>Database not found:</b> <code>{html.escape(str(db_path))}</code>. "
-                 "Check the path in <b>Data source</b>.", "bad")
+            note_html(f"<b>Database not found:</b> <code>{html.escape(str(db_path))}</code>. "
+                 "Check the database path in the data source settings.", "bad")
         except (LookupError, sqlite3.Error, OSError, ValueError):
             logging.exception("Database read failed")
-            note("<b>Could not read the database.</b> Check that the file is a valid SQLite "
+            note_html("<b>Could not read the database.</b> Check that the file is a valid SQLite "
                  "database with a <code>routing_logs</code> table.", "bad")
 
     sf.main_anchor()
     if df is not None:
-        if page == "Command center":
-            hero(df)
-        else:
-            context_strip(db_path, df)
+        evidence_bar(df, db_path)
+    if page != "Judge mode":
+        try:
+            _health = _worker_health()
+        except Exception:
+            _health = {"state": "offline"}
+        if _health.get("state") != "online":
+            st.warning(
+                "Local worker is not online: runs fall back to the free demo responder and "
+                "no GPU energy or CO₂e is measured. Start `local_worker.py` on "
+                "`http://127.0.0.1:8000` to restore real inference."
+            )
     try:
         render_page(page, df)
-    except Exception:  # keep the shell alive and show a clear error state
+    except Exception as exc:  # keep the shell alive and show a clear error state
         logging.exception("Render failed for view %s", page)
         sf.error_state("This view could not be rendered",
-                       "An unexpected error occurred. Check the server log for details.",
+                       f"{type(exc).__name__}: {exc}",
                        retry_key="render_retry")
+    system_status()
     sf.back_to_top()
     footer()
-    sf.cookie_banner()
-
 
 def render_page(page: str, df: pd.DataFrame | None) -> None:
+    if page == "Judge mode":
+        return page_judge(df)
+
     if page == "System architecture":
         return page_architecture(df)
+
+    # Always show the Playground on the Command center,
+    # even when the database has no routing records yet.
+    if page == "Command center":
+        if df is None or df.empty:
+            page_playground(embedded=True, df=df)
+            if df is not None:
+                empty_state(
+                    "No routing records yet. Run a prompt through the Playground to get started."
+                )
+            return
+        return page_overview(df)
+
     if df is None:
         return
+
     if df.empty:
-        return empty_state("The routing_logs table has no rows yet. Send a few prompts through the router and refresh.")
+        return empty_state(
+            "The routing_logs table has no rows yet. Send a few prompts through the router and refresh."
+        )
 
     {
-        "Command center": page_overview,
         "Routing intelligence": page_routing,
         "Energy analytics": page_energy,
         "Model comparison": page_models,
         "Live inference logs": page_logs,
-        "Benchmark analysis": page_benchmark,
     }[page](df)
-
 
 main()

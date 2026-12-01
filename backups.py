@@ -12,7 +12,7 @@ import os
 import shutil
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -53,10 +53,8 @@ def _prune(dest: Path, keep: int) -> None:
             reverse=True,
         )
         for old in copies[keep:]:
-            try:
+            with suppress(OSError):
                 old.unlink()
-            except OSError:
-                pass
 
 
 def make_backup(source_dir: Path = APP_DIR, destination: Path | None = None) -> dict:

@@ -7,6 +7,7 @@ secrets. Cloud Gemini is treated as unconfigured during these checks.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -27,6 +28,8 @@ MANAGED_ENV = (
     "CARBON_CASCADE_REQUIRE_AUTH",
     "CARBON_CASCADE_DB",
     "CARBON_CASCADE_GEMINI_MAX_RUNS_PER_DAY",
+    "CARBON_CASCADE_GRID_LIVE",
+    "CARBON_CASCADE_GRID_INTENSITY",
     "LOCAL_WORKER_URL",
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
@@ -57,6 +60,8 @@ def main() -> int:
         # Test-only values. These are not secrets and are never printed.
         os.environ["CARBON_CASCADE_SECRET"] = "repo-verification-key-only"
         os.environ["CARBON_CASCADE_REQUIRE_AUTH"] = "0"
+        os.environ["CARBON_CASCADE_GRID_LIVE"] = "0"
+        os.environ["CARBON_CASCADE_GRID_INTENSITY"] = "386"
         os.environ["LOCAL_WORKER_URL"] = ""
         os.environ.pop("GEMINI_API_KEY", None)
         os.environ.pop("GEMINI_MODEL", None)
@@ -65,11 +70,11 @@ def main() -> int:
         sys.path.insert(0, str(ROOT))
         os.chdir(ROOT)
 
-        import dashboard  # noqa: E402
-        import database  # noqa: E402
-        import prompt_cache  # noqa: E402
-        import providers  # noqa: E402
-        import router  # noqa: E402
+        import dashboard
+        import database
+        import prompt_cache
+        import providers
+        import router
 
         database.DB_NAME = str(work / "carbon_cascade.db")
         prompt_cache.DB_NAME = str(work / "prompt_cache.db")
@@ -85,7 +90,29 @@ def main() -> int:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )}
         check("routing_logs stores quality reasons", "quality_reason" in columns)
+        check("routing_logs stores grid provenance",
+              {"grid_source", "grid_zone"} <= set(columns))
         check("daily Gemini usage table exists", "gemini_daily_usage" in tables)
+        check("benchmark rows have their own table", "benchmark_runs" in tables)
+
+        # --- Grid provenance and the external cloud estimate ------------- #
+        import benchmark
+        import cloud_baseline
+        import grid_intensity
+
+        reading = grid_intensity.get_grid()
+        check("static grid is labelled STATIC", reading.source == "configured"
+              and reading.label == "STATIC" and reading.value == 386.0)
+        estimate = cloud_baseline.estimate(reading.value)
+        check("cloud baseline is labelled an estimate",
+              estimate["estimated"] is True
+              and estimate["energy_wh"] == 0.24
+              and estimate["energy_low_wh"] < estimate["energy_wh"] < estimate["energy_high_wh"])
+        check("cloud estimate carries its source and range",
+              "Google" in estimate["source"] and "sensitivity" in estimate["envelope"])
+        mean, low, high = benchmark._bootstrap_ci([1.0, 2.0, 3.0, 4.0, 5.0])
+        check("benchmark reports a 95% confidence interval",
+              mean == 3.0 and low < mean < high)
 
         row_id = database.save_result({
             "prompt": "VERIFY: stored row",
@@ -228,9 +255,8 @@ def main() -> int:
         from streamlit.testing.v1 import AppTest
 
         slugs = [
-            "command-center", "routing-intelligence", "energy-analytics",
-            "model-comparison", "live-inference-logs", "benchmark-analysis",
-            "system-architecture",
+            "judge-mode", "command-center", "routing-intelligence", "energy-analytics",
+            "model-comparison", "live-inference-logs", "system-architecture",
         ]
         view_errors = []
         for slug in slugs:
@@ -250,6 +276,9 @@ def main() -> int:
 
         # --- Static guarantees and source integrity ----------------------- #
         dashboard_source = (ROOT / "dashboard.py").read_text(encoding="utf-8")
+        styles_source = (ROOT / "styles.py").read_text(encoding="utf-8") if (ROOT / "styles.py").exists() else ""
+        constants_source = (ROOT / "constants.py").read_text(encoding="utf-8") if (ROOT / "constants.py").exists() else ""
+        combined_source = dashboard_source + "\n" + styles_source + "\n" + constants_source
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         check("receipt download is present", "Download receipt (JSON)" in dashboard_source)
@@ -258,28 +287,27 @@ def main() -> int:
         check("site tools open as a right-side drawer",
               '@_drawer("Site tools")' in site_features_source
               and 'position="right"' in site_features_source)
-        check("search stays in the navigation",
+        check("site tools stay in the header actions",
               'key="headactions"' in dashboard_source
-              and "sf.search_popover(carry)" in dashboard_source)
-        check("header actions cannot cover navigation links",
-              "grid-template-rows: auto auto" in dashboard_source
-              and ".st-key-sitehead .st-key-headactions" in dashboard_source
-              and "pointer-events: none" in dashboard_source
-              and "pointer-events: auto" in dashboard_source)
+              and "sf.site_tools(carry, repo_url)" in dashboard_source)
+        check("header actions do not cover navigation links",
+              '<div class="nav-row">' in dashboard_source
+              and ".st-key-sitehead .st-key-headactions" in combined_source
+              and "pointer-events: none" in combined_source
+              and "pointer-events: auto" in combined_source)
         check("header uses a clear identity and views hierarchy",
-              "grid-template-columns: auto 1fr auto" in dashboard_source
-              and '<span class="nav-label"' in dashboard_source
-              and 'class="databar-label"' in dashboard_source)
-        check("search popover aligns to the header edge",
-              '[data-testid="stPopoverBody"][aria-label="Search"]' in dashboard_source
-              and "var(--head-actions-width) - 340px" in dashboard_source)
+              'class="brand-title"' in dashboard_source
+              and 'aria-label="Primary views"' in dashboard_source
+              and 'key="databar"' in dashboard_source)
+        check("benchmark analysis is not routable",
+              "benchmark-analysis" not in dashboard_source)
         check("site tools are not mixed into the data bar",
               "sf.databar_extras" not in dashboard_source
               and 'st.container(key="toolsbar"' not in site_features_source)
         check("daily cap is documented", "CARBON_CASCADE_GEMINI_MAX_RUNS_PER_DAY" in env_example)
         check("startup is one command", "START_HERE.bat" in readme)
         check("verification is one command", "VERIFY.bat" in readme)
-        check("seven slugs are routable", all(slug in dashboard_source for slug in slugs))
+        check("seven slugs are routable", all(slug in (dashboard_source + constants_source) for slug in slugs))
 
         py_files = [p for p in ROOT.glob("*.py") if p.name != "verify_project.py"]
         bad_compile = []
@@ -304,10 +332,8 @@ def main() -> int:
             else:
                 os.environ[name] = value
         logging.disable(logging.NOTSET)
-        try:
+        with contextlib.suppress(OSError):
             tmp.cleanup()
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":

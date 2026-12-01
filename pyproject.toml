@@ -1,0 +1,48 @@
+[project]
+name = "carbon-cascade"
+version = "1.0.0"
+description = "Local-first AI routing with measured GPU energy and honest carbon accounting."
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit>=1.57",
+    "pandas>=2.0",
+    "plotly>=5.0",
+    "requests>=2.31",
+    "python-dotenv>=1.0",
+    "fastapi>=0.100",
+    "uvicorn>=0.23",
+    "pynvml>=11.5",
+    "cryptography>=41.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.6",
+    "mypy>=1.10",
+    "pytest>=8.0",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "B008", "SIM108", "RUF001", "SIM117"]
+
+[tool.ruff.lint.per-file-ignores]
+"verify_project.py" = ["E402"]
+"dashboard.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+check_untyped_defs = true
+files = ["router.py", "database.py", "config.py", "evaluator.py", "security_utils.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

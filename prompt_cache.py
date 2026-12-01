@@ -32,17 +32,17 @@ def enabled() -> bool:
 
 
 def _key() -> bytes:
-    return hashlib.sha256(f"cc-prompt-cache-v2|{data_protection.secret()}".encode("utf-8")).digest()
+    return hashlib.sha256(f"cc-prompt-cache-v2|{data_protection.secret()}".encode()).digest()
 
 
 def _prompt_hash(prompt: str) -> str:
     text = str(prompt or "").strip()
-    return hmac.new(_key(), text.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(_key(), text.encode(), hashlib.sha256).hexdigest()
 
 
 def _entry_hash(prompt: str, mode: str) -> str:
     text = f"{str(mode or '').strip().lower()}\n{str(prompt or '').strip()}"
-    return hmac.new(_key(), text.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(_key(), text.encode(), hashlib.sha256).hexdigest()
 
 
 def create_table() -> bool:

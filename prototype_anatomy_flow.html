@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Carbon Cascade — WebGL Routing Pipeline</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #060a08;
+      --panel: rgba(10, 18, 14, 0.80);
+      --panel-border: rgba(157, 255, 214, 0.08);
+      --line: rgba(157, 255, 214, 0.12);
+      --line-2: rgba(157, 255, 214, 0.04);
+      --ink: #e8ede9;
+      --ink-2: #9aa8a0;
+      --muted: #5a6a60;
+      --muted-2: #3a4a42;
+      --accent: #9dff8a;
+      --blue: #5cc8ff;
+      --amber: #fbbf24;
+      --purple: #a855f7;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: 'Inter', system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+    #stage {
+      position: relative; width: 100vw; height: 100vh; overflow: hidden;
+      background:
+        radial-gradient(900px 520px at 62% 38%, rgba(30, 78, 58, 0.28), transparent 68%),
+        radial-gradient(620px 420px at 18% 82%, rgba(28, 62, 92, 0.18), transparent 70%),
+        linear-gradient(180deg, #060a08 0%, #07100c 55%, #050806 100%);
+    }
+    #viewport { position: absolute; inset: 0 220px 0 300px; z-index: 1; overflow: hidden; }
+    #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; filter: contrast(1.06) saturate(1.10) brightness(1.02); }
+    #vignette { position: absolute; inset: 0; pointer-events: none; z-index: 1; background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,0.35) 100%); }
+
+    .glass {
+      background: var(--panel);
+      backdrop-filter: blur(22px) saturate(1.5);
+      -webkit-backdrop-filter: blur(22px) saturate(1.5);
+      border: 1px solid var(--panel-border);
+      border-radius: 16px;
+      box-shadow: 0 18px 50px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.05);
+    }
+
+    .overlay { position: absolute; top: 24px; left: 24px; z-index: 20; padding: 20px 22px; width: 286px; }
+    .brand { display: flex; align-items: center; gap: 11px; margin-bottom: 16px; }
+    .brand-mark {
+      width: 36px; height: 36px; border-radius: 10px;
+      background: linear-gradient(135deg, #1a3328, #2d5a45);
+      display: flex; align-items: center; justify-content: center;
+      font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600;
+      color: var(--accent); border: 1px solid rgba(157,255,214,0.18);
+      box-shadow: 0 0 22px rgba(157,255,214,0.08), inset 0 1px 0 rgba(255,255,255,0.08);
+      position: relative;
+    }
+    .brand-mark::after {
+      content: ''; position: absolute; bottom: -2px; right: -2px;
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--accent); border: 2px solid var(--bg);
+      box-shadow: 0 0 8px var(--accent);
+    }
+    .brand-text { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 9px; color: var(--muted); font-family: 'JetBrains Mono', monospace; letter-spacing: 0.13em; text-transform: uppercase; margin-top: 3px; }
+    .overlay h1 { font-size: 14.5px; font-weight: 600; margin-bottom: 5px; letter-spacing: -0.01em; }
+    .overlay p { font-size: 11px; color: var(--ink-2); line-height: 1.6; margin-bottom: 14px; }
+    .stat-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.035); }
+    .stat-row:last-child { border-bottom: none; }
+    .stat-label { font-size: 9px; color: var(--muted); font-family: 'JetBrains Mono', monospace; letter-spacing: 0.07em; text-transform: uppercase; white-space: nowrap; }
+    .stat-value { font-size: 11.5px; font-weight: 600; font-family: 'JetBrains Mono', monospace; letter-spacing: -0.01em; text-align: right; white-space: nowrap; }
+    .stat-value.green { color: var(--accent); }
+    .stat-value.amber { color: var(--amber); }
+    .stat-value.blue { color: var(--blue); }
+    .stat-value.purple { color: var(--purple); }
+    .tag { display: inline-block; margin-left: 5px; padding: 2px 5px; border-radius: 999px; border: 1px solid var(--line); font: 500 8px/1 'JetBrains Mono', monospace; letter-spacing: 0.08em; color: var(--muted); vertical-align: 1px; }
+    .tag.is-live { color: var(--accent); border-color: rgba(157,255,214,0.45); background: rgba(157,255,214,0.10); }
+
+    .legend { position: absolute; top: 24px; right: 24px; z-index: 20; padding: 16px 18px; width: 196px; }
+    .legend-title { font-size: 9px; color: var(--muted); font-family: 'JetBrains Mono', monospace; letter-spacing: 0.14em; text-transform: uppercase; margin-bottom: 11px; }
+    .legend-item { display: flex; align-items: center; gap: 9px; margin: 7px 0; font-size: 10.5px; color: var(--ink-2); }
+    .legend-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .legend-line { width: 22px; height: 1.5px; flex-shrink: 0; border-radius: 1px; }
+
+    .title-bar { position: absolute; bottom: 84px; left: 50%; transform: translateX(-50%); z-index: 20; text-align: center; pointer-events: none; }
+    .title-bar h2 { font-size: 9.5px; color: var(--muted); font-weight: 500; letter-spacing: 0.2em; text-transform: uppercase; font-family: 'JetBrains Mono', monospace; }
+    .title-bar p { font-size: 8.5px; color: var(--muted-2); margin-top: 4px; letter-spacing: 0.06em; }
+
+    .controls { position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 20; display: flex; gap: 6px; padding: 6px; }
+    .controls button {
+      background: rgba(10, 18, 14, 0.66); backdrop-filter: blur(16px);
+      border: 1px solid var(--line); border-radius: 9px;
+      color: var(--ink-2); padding: 8px 16px; font-size: 10px; cursor: pointer;
+      font-family: 'JetBrains Mono', monospace; letter-spacing: 0.07em; text-transform: uppercase;
+      transition: color .25s, border-color .25s, background .25s, transform .25s;
+    }
+    .controls button:hover { color: var(--accent); border-color: rgba(157,255,214,0.28); background: rgba(157,255,214,0.05); transform: translateY(-1px); }
+    .controls button.active { color: var(--accent); border-color: var(--accent); background: rgba(157,255,214,0.08); box-shadow: 0 0 14px rgba(157,255,214,0.10); }
+
+    .corner { position: absolute; bottom: 22px; right: 24px; z-index: 20; font-size: 8px; color: var(--muted-2); font-family: 'JetBrains Mono', monospace; letter-spacing: 0.12em; text-transform: uppercase; }
+
+    /* HTML labels track projected 3D node centres */
+    #labels { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+    .node-label {
+      position: absolute; transform: translate(-50%, 0); text-align: center; pointer-events: auto;
+      cursor: pointer; white-space: nowrap; transition: opacity .2s;
+    }
+    .node-label b {
+      display: block; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; font-weight: 500;
+      color: #b9c8bf; letter-spacing: 0.01em; text-shadow: 0 1px 10px rgba(0,0,0,0.9);
+    }
+    .node-label span {
+      display: block; margin-top: 3px; font-family: 'JetBrains Mono', monospace; font-size: 9px;
+      color: #5f7267; letter-spacing: 0.04em; text-shadow: 0 1px 8px rgba(0,0,0,0.9);
+    }
+    .node-label:hover b { color: #eafff2; }
+
+    .tooltip {
+      position: absolute; z-index: 30; padding: 8px 11px; border-radius: 8px;
+      background: rgba(10, 18, 14, 0.96); backdrop-filter: blur(16px);
+      border: 1px solid var(--line); font-size: 10px; color: var(--ink);
+      font-family: 'JetBrains Mono', monospace; pointer-events: none;
+      opacity: 0; transition: opacity .18s; white-space: nowrap;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.45);
+    }
+    .tooltip.visible { opacity: 1; }
+    .tooltip .tt-title { color: var(--accent); font-weight: 600; margin-bottom: 2px; }
+    .tooltip .tt-val { color: var(--ink-2); }
+
+    .fallback {
+      position: absolute; inset: 0; z-index: 15; display: flex; align-items: center; justify-content: center;
+      padding: 24px; text-align: center; color: var(--ink-2); font-size: 12px; line-height: 1.6;
+    }
+    .fallback[hidden] { display: none; }
+
+    @media (max-width: 980px) {
+      #viewport { inset: 0 16px 0 270px; }
+      .legend { display: none; }
+      .overlay { width: 236px; padding: 16px 18px; }
+      .title-bar { display: none; }
+      .corner { display: none; }
+      .node-label b { font-size: 11px; }
+      .node-label span { font-size: 8px; }
+    }
+    @media (max-width: 720px) {
+      #viewport { inset: 168px 0 62px 0; }
+      .overlay { top: 10px; left: 10px; right: 10px; width: auto; padding: 12px 14px; }
+      .overlay .brand { margin-bottom: 8px; }
+      .overlay h1, .overlay p { display: none; }
+      .overlay .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+      .stat-row { padding: 5px 0; }
+      .stat-row:nth-child(5), .stat-row:nth-child(6) { display: none; }
+      .controls { bottom: 10px; gap: 4px; padding: 4px; }
+      .controls button { padding: 7px 10px; font-size: 9px; }
+      .node-label b { font-size: 9.5px; }
+      .node-label span { display: none; }
+    }
+    @media (max-height: 520px) {
+      #viewport { inset: 0 0 0 250px; }
+      .overlay p { display: none; }
+      .title-bar { display: none; }
+      .stat-row:nth-child(5), .stat-row:nth-child(6) { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .controls button { transition: none; }
+    }
+  </style>
+</head>
+<body>
+<div id="stage">
+  <div id="viewport">
+    <canvas id="gl" aria-label="Interactive 3D visualization of the routing pipeline"></canvas>
+    <div id="labels" aria-hidden="true"></div>
+    <div id="vignette" aria-hidden="true"></div>
+  </div>
+
+  <div class="overlay glass">
+    <div class="brand">
+      <div class="brand-mark">CC</div>
+      <div>
+        <div class="brand-text">Carbon Cascade</div>
+        <div class="brand-sub">WebGL routing flow</div>
+      </div>
+    </div>
+    <h1>Live routing pipeline</h1>
+    <p id="stat-inline">Real-time 3D view of the carbon-aware decision pipeline.</p>
+    <div class="stats">
+      <div class="stat-row"><span class="stat-label">Logged rows</span><span class="stat-value green" id="stat-total">0</span></div>
+      <div class="stat-row"><span class="stat-label">Local / Cloud</span><span class="stat-value green" id="stat-local-cloud">0 / 0</span></div>
+      <div class="stat-row"><span class="stat-label">Measured energy</span><span class="stat-value amber" id="stat-energy">N/A</span></div>
+      <div class="stat-row"><span class="stat-label">Grid intensity</span><span class="stat-value blue" id="stat-grid">N/A</span></div>
+      <div class="stat-row"><span class="stat-label">Cloud baseline</span><span class="stat-value purple" id="stat-cloud">N/A</span></div>
+      <div class="stat-row"><span class="stat-label">Local benchmark</span><span class="stat-value green" id="stat-bench">not run</span></div>
+    </div>
+  </div>
+
+  <div class="legend glass">
+    <div class="legend-title">Pipeline stages</div>
+    <div class="legend-item"><span class="legend-dot" style="background:#9dff8a;box-shadow:0 0 6px #9dff8a"></span>01 Prompt → Classify</div>
+    <div class="legend-item"><span class="legend-dot" style="background:#5cc8ff;box-shadow:0 0 6px #5cc8ff"></span>02 Classify → Route</div>
+    <div class="legend-item"><span class="legend-dot" style="background:#fbbf24;box-shadow:0 0 6px #fbbf24"></span>03 Route → Measure</div>
+    <div class="legend-item"><span class="legend-dot" style="background:#a855f7;box-shadow:0 0 6px #a855f7"></span>04 Measure → Verify</div>
+    <div class="legend-item"><span class="legend-line" style="background:#5cc8ff"></span>Cloud branch</div>
+    <div class="legend-item"><span class="legend-line" style="background:#9dff8a;opacity:0.45"></span>Local branch</div>
+  </div>
+
+  <div class="title-bar">
+    <h2>Carbon-aware routing pipeline</h2>
+    <p>Prompt → Classify → Route → Measure → Verify · drag to orbit · ⌘/Ctrl + scroll to zoom</p>
+  </div>
+
+  <div class="controls">
+    <button id="btn-flow" class="active" type="button">Flow</button>
+    <button id="btn-pulse" type="button">Pulse</button>
+    <button id="btn-rotate" type="button">Rotate</button>
+    <button id="btn-reset" type="button">Reset</button>
+  </div>
+
+  <div class="corner">WebGL2 · perspective · NVML-measured stats</div>
+  <div class="tooltip" id="tooltip"></div>
+  <div class="fallback" id="fallback" hidden>
+    <div><b>WebGL2 is unavailable in this browser.</b><br>
+    The routing numbers above are still live; enable hardware acceleration to see the 3D scene.</div>
+  </div>
+</div>
+
+<script>
+  // ---- Live stats (injected by the dashboard; safe defaults for standalone use) ----
+  /*__CC_STATS__*/
+  const STATS = Object.assign({
+    total: 0, local: 0, cloud: 0, baseline: 0,
+    energy: null, grid: null, grid_label: 'STATIC', grid_zone: 'GB',
+    grid_provider: 'configured constant', grid_live: false, grid_stale: false,
+    cloud_est: 0.24, cloud_low: 0.12, cloud_high: 0.48,
+    bench_n: 0, bench_energy: null, bench_energy_low: null, bench_energy_high: null,
+    bench_latency: null, bench_latency_low: null, bench_latency_high: null,
+  }, (typeof window !== 'undefined' && window.__CC_STATS__) || {});
+
+  const num = (v) => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);
+  const fmt = (v, digits) => { const n = num(v); return n === null ? 'N/A' : n.toFixed(digits); };
+
+  function setText(id, value) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = value;
+  }
+
+  const energyText = num(STATS.energy) === null ? 'N/A' : num(STATS.energy).toFixed(2) + ' Wh';
+  const gridText = num(STATS.grid) === null ? 'N/A' : Math.round(num(STATS.grid)) + ' g/kWh';
+  const cloudText = num(STATS.cloud_est) === null ? 'N/A'
+    : num(STATS.cloud_est).toFixed(2) + ' Wh est.';
+  const benchText = num(STATS.bench_n) > 0
+    ? Number(STATS.bench_n).toLocaleString() + ' runs · ' + fmt(STATS.bench_energy, 3) + ' Wh'
+    : 'not run';
+
+  setText('stat-total', Number(STATS.total || 0).toLocaleString());
+  setText('stat-local-cloud', Number(STATS.local || 0) + ' / ' + Number(STATS.cloud || 0));
+  setText('stat-energy', energyText);
+  setText('stat-cloud', cloudText);
+  setText('stat-bench', benchText);
+  const gridEl = document.getElementById('stat-grid');
+  if (gridEl) {
+    gridEl.textContent = gridText + ' ';
+    const tag = document.createElement('span');
+    tag.className = 'tag' + (STATS.grid_live ? ' is-live' : '');
+    tag.textContent = (STATS.grid_label || (STATS.grid_live ? 'LIVE' : 'STATIC')) + ' · ' + (STATS.grid_zone || '—');
+    gridEl.appendChild(tag);
+  }
+  setText('stat-inline', Number(STATS.total || 0) + ' logged requests · '
+    + Number(STATS.local || 0) + ' local · ' + Number(STATS.cloud || 0) + ' cloud. '
+    + 'Drag to orbit the 3D pipeline.');
+
+  // ---- Tiny matrix helpers (column-major, WebGL layout) ----
+  function perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) / (near - far), -1,
+      0, 0, (2 * far * near) / (near - far), 0,
+    ]);
+  }
+
+  function lookAt(eye, target, up) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let len = Math.hypot(zx, zy, zz) || 1; zx /= len; zy /= len; zz /= len;
+    let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz) || 1; xx /= len; xy /= len; xz /= len;
+    const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, xy, xz, 0,
+      yx, yy, yz, 0,
+      zx, zy, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1,
+    ]);
+  }
+
+  function multiply(a, b) {
+    const out = new Float32Array(16);
+    for (let col = 0; col < 4; col++) {
+      for (let row = 0; row < 4; row++) {
+        out[col * 4 + row] =
+          a[row] * b[col * 4] +
+          a[4 + row] * b[col * 4 + 1] +
+          a[8 + row] * b[col * 4 + 2] +
+          a[12 + row] * b[col * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  // ---- Scene definition ----
+  const nodes = [
+    { id: 'prompt',   pos: [-10.0, 0, 0],  color: [0.90, 0.97, 0.92], label: 'Prompt',   sub: '01 · Input', offset: 42 },
+    { id: 'classify', pos: [-5.0, 0, 0],   color: [0.62, 1.00, 0.54], label: 'Classify', sub: '02 · Heuristic', offset: 44 },
+    { id: 'route',    pos: [0, 0, 0],      color: [0.36, 0.78, 1.00], label: 'Route',    sub: '03 · Signal', offset: 42 },
+    { id: 'measure',  pos: [5.0, 0, 0],    color: [0.98, 0.75, 0.14], label: 'Measure',  sub: '04 · NVML', offset: 44 },
+    { id: 'verify',   pos: [10.0, 0, 0],   color: [0.66, 0.33, 0.97], label: 'Verify',   sub: '05 · Quality', offset: 42 },
+    { id: 'local',    pos: [0, 0, 5.2],  color: [0.62, 1.00, 0.54], label: 'Local Qwen', sub: Number(STATS.local || 0) + ' rows', offset: -44 },
+    { id: 'cloud',    pos: [0, 0, -5.2], color: [0.36, 0.78, 1.00], label: 'Cloud Gemini', sub: Number(STATS.cloud || 0) + ' rows · est.', offset: 74 },
+  ];
+  const nodeById = Object.fromEntries(nodes.map(n => [n.id, n]));
+  const edges = [
+    { a: 'prompt', b: 'classify', color: [0.62, 1.00, 0.54] },
+    { a: 'classify', b: 'route', color: [0.36, 0.78, 1.00] },
+    { a: 'route', b: 'measure', color: [0.98, 0.75, 0.14] },
+    { a: 'measure', b: 'verify', color: [0.66, 0.33, 0.97] },
+    { a: 'route', b: 'local', color: [0.62, 1.00, 0.54], branch: true },
+    { a: 'route', b: 'cloud', color: [0.36, 0.78, 1.00], branch: true },
+  ];
+
+  const canvas = document.getElementById('gl');
+  const fallback = document.getElementById('fallback');
+
+  // Hover tracking for sphere scale
+  const hover = { x: -1, y: -1 };
+  canvas.addEventListener('pointermove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    hover.x = (e.clientX - rect.left) / Math.max(1, rect.width);
+    hover.y = (e.clientY - rect.top) / Math.max(1, rect.height);
+  });
+  canvas.addEventListener('pointerleave', () => { hover.x = -1; hover.y = -1; });
+  const gl = canvas.getContext('webgl2', {
+    alpha: true, antialias: true, powerPreference: 'high-performance',
+    preserveDrawingBuffer: true,
+  });
+
+  if (!gl) {
+    fallback.hidden = false;
+    canvas.style.display = 'none';
+    document.getElementById('labels').style.display = 'none';
+  } else {
+    init(gl);
+  }
+
+  function init(gl) {
+    const VS_SHADOW = `#version 300 es
+      layout(location = 0) in vec2 aCorner;
+      uniform mat4 uViewProj;
+      uniform vec3 uCenter;
+      uniform float uRadius;
+      uniform float uF;
+      uniform float uAspect;
+      out vec2 vUV;
+      void main() {
+        vec4 c = uViewProj * vec4(uCenter, 1.0);
+        float ndcR = uRadius * uF / max(0.001, c.w);
+        // Flattened ellipse on the floor plane
+        vec2 off = vec2(aCorner.x * ndcR / uAspect * 1.7, aCorner.y * ndcR * 0.35);
+        vUV = aCorner;
+        gl_Position = vec4(c.xy + off * c.w, c.z, c.w);
+      }`;
+    const FS_SHADOW = `#version 300 es
+      precision highp float;
+      in vec2 vUV;
+      out vec4 outColor;
+      void main() {
+        float r2 = dot(vUV, vUV);
+        if (r2 > 1.0) discard;
+        float a = (1.0 - smoothstep(0.0, 0.9, r2)) * 0.38;
+        outColor = vec4(0.0, 0.0, 0.0, a);
+      }`;
+
+    const VS_SPHERE = `#version 300 es
+      layout(location = 0) in vec2 aCorner;
+      uniform mat4 uViewProj;
+      uniform vec3 uCenter;
+      uniform float uRadius;
+      uniform float uF;
+      uniform float uAspect;
+      out vec2 vUV;
+      void main() {
+        // Screen-space billboard: offset in clip space so the sprite stays a
+        // true circle facing the camera, whatever the view matrix holds.
+        vec4 c = uViewProj * vec4(uCenter, 1.0);
+        float ndcR = uRadius * uF / max(0.001, c.w);
+        vec2 off = vec2(aCorner.x * ndcR / uAspect, aCorner.y * ndcR);
+        vUV = aCorner;
+        gl_Position = vec4(c.xy + off * c.w, c.z, c.w);
+      }`;
+
+    const FS_SPHERE = `#version 300 es
+      precision highp float;
+      in vec2 vUV;
+      uniform vec3 uColor;
+      uniform float uGlow;
+      out vec4 outColor;
+      void main() {
+        float r2 = dot(vUV, vUV);
+        if (r2 > 1.0) discard;
+        float z = sqrt(max(0.0, 1.0 - r2));
+        vec3 n = vec3(vUV, z);
+        // Primary key light
+        vec3 L1 = normalize(vec3(-0.45, 0.75, 0.55));
+        float diff1 = max(dot(n, L1), 0.0);
+        // Rim / fill light from behind
+        vec3 L2 = normalize(vec3(0.35, -0.25, -0.90));
+        float diff2 = max(dot(n, L2), 0.0) * 0.35;
+        // Fresnel rim
+        float fresnel = pow(1.0 - max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0), 3.2);
+        // Specular (tight, bright)
+        float spec1 = pow(max(dot(reflect(-L1, n), vec3(0.0, 0.0, 1.0)), 0.0), 64.0);
+        float spec2 = pow(max(dot(reflect(-L2, n), vec3(0.0, 0.0, 1.0)), 0.0), 24.0) * 0.4;
+        vec3 col = uColor * (0.30 + 0.55 * diff1 + 0.18 * diff2);
+        col += uColor * fresnel * (0.75 + 0.5 * uGlow);
+        col += vec3(1.0) * (spec1 * 0.55 + spec2 * 0.15);
+        col += uColor * 0.10; // ambient
+        float alpha = 1.0 - smoothstep(0.92, 1.0, sqrt(r2));
+        outColor = vec4(col, alpha);
+      }`;
+
+    const VS_GLOW = `#version 300 es
+      layout(location = 0) in vec2 aCorner;
+      uniform mat4 uViewProj;
+      uniform vec3 uCenter;
+      uniform float uRadius;
+      uniform float uF;
+      uniform float uAspect;
+      out vec2 vUV;
+      void main() {
+        vec4 c = uViewProj * vec4(uCenter, 1.0);
+        float ndcR = uRadius * uF / max(0.001, c.w);
+        vec2 off = vec2(aCorner.x * ndcR / uAspect, aCorner.y * ndcR);
+        vUV = aCorner;
+        gl_Position = vec4(c.xy + off * c.w, c.z, c.w);
+      }`;
+
+    const FS_GLOW = `#version 300 es
+      precision highp float;
+      in vec2 vUV;
+      uniform vec3 uColor;
+      uniform float uIntensity;
+      out vec4 outColor;
+      void main() {
+        float r2 = dot(vUV, vUV);
+        if (r2 > 1.0) discard;
+        float a = pow(max(0.0, 1.0 - r2), 2.6) * uIntensity;
+        outColor = vec4(uColor * a, a);
+      }`;
+
+    const VS_EDGE = `#version 300 es
+      layout(location = 0) in vec3 aPosA;
+      layout(location = 1) in vec3 aPosB;
+      layout(location = 2) in float aEnd;
+      layout(location = 3) in float aSide;
+      uniform mat4 uViewProj;
+      uniform vec3 uEye;
+      uniform float uWidth;
+      out float vT;
+      out float vSide;
+      void main() {
+        vec3 mid = mix(aPosA, aPosB, aEnd);
+        vec3 dir = normalize(aPosB - aPosA);
+        vec3 viewDir = normalize(uEye - mid);
+        vec3 side = normalize(cross(dir, viewDir));
+        vec3 world = mid + side * aSide * uWidth;
+        vT = aEnd;
+        vSide = aSide;
+        gl_Position = uViewProj * vec4(world, 1.0);
+      }`;
+
+    const FS_EDGE = `#version 300 es
+      precision highp float;
+      in float vT;
+      in float vSide;
+      uniform vec3 uColor;
+      uniform float uTime;
+      uniform float uAlpha;
+      uniform float uFlow;
+      out vec4 outColor;
+      void main() {
+        float edge = smoothstep(1.0, 0.12, abs(vSide));
+        float pulse = 0.5 + 0.5 * sin(vT * 9.0 - uTime * 3.0);
+        float flow = mix(1.0, 0.35 + 1.15 * pulse * pulse, uFlow);
+        float a = edge * flow * uAlpha;
+        outColor = vec4(uColor * a, a);
+      }`;
+
+    const VS_PARTICLE = `#version 300 es
+      layout(location = 0) in vec3 aPos;
+      layout(location = 1) in vec3 aColor;
+      layout(location = 2) in float aSize;
+      uniform mat4 uViewProj;
+      uniform float uScale;
+      out vec3 vColor;
+      void main() {
+        vec4 clip = uViewProj * vec4(aPos, 1.0);
+        gl_Position = clip;
+        gl_PointSize = clamp(aSize * uScale / max(0.001, clip.w), 1.0, 26.0);
+        vColor = aColor;
+      }`;
+
+    const FS_PARTICLE = `#version 300 es
+      precision highp float;
+      in vec3 vColor;
+      out vec4 outColor;
+      void main() {
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        float r2 = dot(p, p);
+        if (r2 > 1.0) discard;
+        float a = pow(1.0 - r2, 2.0);
+        outColor = vec4(vColor * a, a);
+      }`;
+
+    const VS_FLOOR = `#version 300 es
+      layout(location = 0) in vec3 aPos;
+      uniform mat4 uViewProj;
+      out vec3 vWorld;
+      void main() {
+        vWorld = aPos;
+        gl_Position = uViewProj * vec4(aPos, 1.0);
+      }`;
+
+    const FS_FLOOR = `#version 300 es
+      precision highp float;
+      in vec3 vWorld;
+      uniform vec3 uColor;
+      out vec4 outColor;
+      void main() {
+        vec2 p = vWorld.xz;
+        vec2 g = abs(fract(p * 0.5) - 0.5) / max(fwidth(p * 0.5), vec2(1e-5));
+        float line = 1.0 - min(min(g.x, g.y), 1.0);
+        float fade = smoothstep(15.0, 3.0, length(p));
+        float a = line * 0.10 * fade;
+        outColor = vec4(uColor, a);
+      }`;
+
+    function compile(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        console.error('Shader compile failed:', gl.getShaderInfoLog(shader));
+      }
+      return shader;
+    }
+
+    function program(vsSource, fsSource) {
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        console.error('Program link failed:', gl.getProgramInfoLog(prog));
+      }
+      return prog;
+    }
+
+    const shadowProg = program(VS_SHADOW, FS_SHADOW);
+const sphereProg = program(VS_SPHERE, FS_SPHERE);
+    const glowProg = program(VS_GLOW, FS_GLOW);
+    const edgeProg = program(VS_EDGE, FS_EDGE);
+    const particleProg = program(VS_PARTICLE, FS_PARTICLE);
+    const floorProg = program(VS_FLOOR, FS_FLOOR);
+
+    const U = (prog, name) => gl.getUniformLocation(prog, name);
+
+    // Quad geometry
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1, 1, -1, -1, 1,
+      -1, 1, 1, -1, 1, 1,
+    ]), gl.STATIC_DRAW);
+
+    // Edge geometry: 6 vertices per edge, 8 floats each
+    const edgeData = new Float32Array(edges.length * 6 * 8);
+    let eo = 0;
+    edges.forEach((edge) => {
+      const a = nodeById[edge.a].pos, b = nodeById[edge.b].pos;
+      for (const [end, side] of [[0, -1], [0, 1], [1, -1], [1, -1], [0, 1], [1, 1]]) {
+        edgeData.set([a[0], a[1], a[2], b[0], b[1], b[2], end, side], eo);
+        eo += 8;
+      }
+    });
+    const edgeBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, edgeData, gl.STATIC_DRAW);
+
+    // Floor quad
+    const floorBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, floorBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -16, -1.35, -16, 16, -1.35, -16, -16, -1.35, 16,
+      -16, -1.35, 16, 16, -1.35, -16, 16, -1.35, 16,
+    ]), gl.STATIC_DRAW);
+
+    // Particles
+    const PARTICLE_COUNT = 130;
+    const particleData = new Float32Array(PARTICLE_COUNT * 7);
+    const particles = [];
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      particles.push({
+        x: -10 + Math.random() * 20,
+        z: (Math.random() - 0.5) * 0.55,
+        speed: 0.55 + Math.random() * 1.15,
+        size: 1.2 + Math.random() * 2.4,
+      });
+    }
+    const particleBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, particleBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, particleData, gl.DYNAMIC_DRAW);
+
+    // ---- Camera ----
+    const cam = {
+      yaw: -0.62, pitch: 0.40, dist: 26, target: [0, 0, 0],
+      autoRotate: false, userZoom: false, drag: null,
+    };
+    const HOME = { yaw: -0.62, pitch: 0.40 };
+    let flowActive = true;
+    let pulseBoost = 0;
+    let time = 0;
+    let last = performance.now();
+
+    function fitDistance() {
+      // Fit from the real projected bounds, including the camera angle and
+      // perspective, so the pipeline never clips at narrow widths.
+      const aspect = Math.max(0.35, canvas.clientWidth / Math.max(1, canvas.clientHeight));
+      const fov = 45 * Math.PI / 180;
+      const proj = perspective(fov, aspect, 0.1, 220);
+      const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+      let dist = 26;
+      for (let iter = 0; iter < 8; iter++) {
+        let need = 1;
+        // Sample a small yaw arc so auto-rotate stays inside the frame.
+        for (let s = -2; s <= 2; s++) {
+          const yaw = cam.yaw + s * 0.22;
+          const eye = [
+            cam.target[0] + dist * cp * Math.sin(yaw),
+            cam.target[1] + dist * sp,
+            cam.target[2] + dist * cp * Math.cos(yaw),
+          ];
+          const vp = multiply(proj, lookAt(eye, cam.target, [0, 1, 0]));
+          for (const n of nodes) {
+            const x = vp[0] * n.pos[0] + vp[4] * n.pos[1] + vp[8] * n.pos[2] + vp[12];
+            const y = vp[1] * n.pos[0] + vp[5] * n.pos[1] + vp[9] * n.pos[2] + vp[13];
+            const w = vp[3] * n.pos[0] + vp[7] * n.pos[1] + vp[11] * n.pos[2] + vp[15];
+            if (w <= 0.001) { need = Math.max(need, 2); continue; }
+            const nx = Math.abs(x / w), ny = y / w;
+            need = Math.max(need, nx / 0.84, ny > 0 ? ny / 0.66 : -ny / 0.86);
+          }
+        }
+        dist *= need;
+        if (Math.abs(need - 1) < 0.008) break;
+      }
+      return dist;
+    }
+
+    function resize() {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const width = Math.max(1, canvas.clientWidth);
+      const height = Math.max(1, canvas.clientHeight);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      if (!cam.userZoom) cam.dist = fitDistance();
+    }
+    resize();
+    window.addEventListener('resize', resize);
+
+    function eyePosition() {
+      const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+      return [
+        cam.target[0] + cam.dist * cp * Math.sin(cam.yaw),
+        cam.target[1] + cam.dist * sp,
+        cam.target[2] + cam.dist * cp * Math.cos(cam.yaw),
+      ];
+    }
+
+    // ---- Labels ----
+    const labelLayer = document.getElementById('labels');
+    const labelEls = {};
+    nodes.forEach((node) => {
+      const el = document.createElement('div');
+      el.className = 'node-label';
+      el.dataset.id = node.id;
+      el.innerHTML = '<b>' + node.label + '</b><span>' + node.sub + '</span>';
+      el.addEventListener('mouseenter', (event) => showTooltip(event, node));
+      el.addEventListener('mousemove', (event) => moveTooltip(event));
+      el.addEventListener('mouseleave', hideTooltip);
+      el.addEventListener('click', () => { pulseBoost = 1; });
+      labelLayer.appendChild(el);
+      labelEls[node.id] = el;
+    });
+
+    const tooltip = document.getElementById('tooltip');
+    const stageRect = () => document.getElementById('stage').getBoundingClientRect();
+    function showTooltip(event, node) {
+      tooltip.innerHTML = '<div class="tt-title">' + node.label + '</div><div class="tt-val">' + node.sub + '</div>';
+      tooltip.classList.add('visible');
+      moveTooltip(event);
+    }
+    function moveTooltip(event) {
+      const rect = stageRect();
+      tooltip.style.left = (event.clientX - rect.left + 12) + 'px';
+      tooltip.style.top = (event.clientY - rect.top - 28) + 'px';
+    }
+    function hideTooltip() { tooltip.classList.remove('visible'); }
+
+    // ---- Interaction ----
+    canvas.addEventListener('pointerdown', (event) => {
+      cam.drag = { x: event.clientX, y: event.clientY, yaw: cam.yaw, pitch: cam.pitch };
+      canvas.setPointerCapture(event.pointerId);
+    });
+    canvas.addEventListener('pointermove', (event) => {
+      if (!cam.drag) return;
+      const dx = event.clientX - cam.drag.x;
+      const dy = event.clientY - cam.drag.y;
+      cam.yaw = cam.drag.yaw - dx * 0.006;
+      cam.pitch = Math.max(-0.05, Math.min(1.15, cam.drag.pitch + dy * 0.005));
+    });
+    const endDrag = () => { cam.drag = null; };
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+    canvas.addEventListener('wheel', (event) => {
+      // Let the page scroll normally; zoom only with an explicit modifier so the
+      // embedded card never traps the judge's scroll.
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      cam.dist = Math.max(12, Math.min(70, cam.dist + event.deltaY * 0.02));
+      cam.userZoom = true;
+    }, { passive: false });
+
+    // ---- Controls ----
+    document.getElementById('btn-flow').addEventListener('click', (event) => {
+      flowActive = !flowActive;
+      event.currentTarget.classList.toggle('active', flowActive);
+    });
+    document.getElementById('btn-pulse').addEventListener('click', () => { pulseBoost = 1; });
+    document.getElementById('btn-rotate').addEventListener('click', (event) => {
+      cam.autoRotate = !cam.autoRotate;
+      event.currentTarget.classList.toggle('active', cam.autoRotate);
+    });
+    document.getElementById('btn-reset').addEventListener('click', () => {
+      cam.yaw = HOME.yaw; cam.pitch = HOME.pitch;
+      cam.autoRotate = false; cam.userZoom = false;
+      cam.dist = fitDistance();
+      flowActive = true; pulseBoost = 0;
+      particles.forEach((p) => { p.x = -10 + Math.random() * 20; p.z = (Math.random() - 0.5) * 0.55; });
+      document.getElementById('btn-flow').classList.add('active');
+      document.getElementById('btn-rotate').classList.remove('active');
+    });
+
+    // ---- Render loop ----
+    function drawSphere(prog, center, radius, color, glow, uniforms) {
+      gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.uniformMatrix4fv(uniforms.viewProj, false, uniforms.viewProjValue);
+      gl.uniform3fv(uniforms.center, center);
+      gl.uniform1f(uniforms.radius, radius);
+      gl.uniform1f(uniforms.f, uniforms.fValue);
+      gl.uniform1f(uniforms.aspect, uniforms.aspectValue);
+      if (uniforms.color) gl.uniform3fv(uniforms.color, color);
+      if (uniforms.glow) gl.uniform1f(uniforms.glow, glow);
+      if (uniforms.intensity) gl.uniform1f(uniforms.intensity, glow);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+
+    const shadowU = {
+      viewProj: U(shadowProg, 'uViewProj'), center: U(shadowProg, 'uCenter'),
+      radius: U(shadowProg, 'uRadius'), f: U(shadowProg, 'uF'),
+      aspect: U(shadowProg, 'uAspect'),
+    };
+    const sphereU = {
+      viewProj: U(sphereProg, 'uViewProj'), center: U(sphereProg, 'uCenter'),
+      radius: U(sphereProg, 'uRadius'), f: U(sphereProg, 'uF'),
+      aspect: U(sphereProg, 'uAspect'),
+      color: U(sphereProg, 'uColor'), glow: U(sphereProg, 'uGlow'),
+    };
+    const glowU = {
+      viewProj: U(glowProg, 'uViewProj'), center: U(glowProg, 'uCenter'),
+      radius: U(glowProg, 'uRadius'), f: U(glowProg, 'uF'),
+      aspect: U(glowProg, 'uAspect'),
+      color: U(glowProg, 'uColor'), intensity: U(glowProg, 'uIntensity'),
+    };
+    const edgeU = {
+      viewProj: U(edgeProg, 'uViewProj'), eye: U(edgeProg, 'uEye'),
+      width: U(edgeProg, 'uWidth'), color: U(edgeProg, 'uColor'),
+      time: U(edgeProg, 'uTime'), alpha: U(edgeProg, 'uAlpha'),
+      flow: U(edgeProg, 'uFlow'),
+    };
+    const particleU = {
+      viewProj: U(particleProg, 'uViewProj'), scale: U(particleProg, 'uScale'),
+    };
+    const floorU = {
+      viewProj: U(floorProg, 'uViewProj'), color: U(floorProg, 'uColor'),
+    };
+
+    function projectPoint(p, viewProj) {
+      const x = viewProj[0] * p[0] + viewProj[4] * p[1] + viewProj[8] * p[2] + viewProj[12];
+      const y = viewProj[1] * p[0] + viewProj[5] * p[1] + viewProj[9] * p[2] + viewProj[13];
+      const z = viewProj[2] * p[0] + viewProj[6] * p[1] + viewProj[10] * p[2] + viewProj[14];
+      const w = viewProj[3] * p[0] + viewProj[7] * p[1] + viewProj[11] * p[2] + viewProj[15];
+      if (w <= 0.001) return null;
+      return {
+        x: (x / w * 0.5 + 0.5) * canvas.clientWidth,
+        y: (1 - (y / w * 0.5 + 0.5)) * canvas.clientHeight,
+        depth: z / w,
+      };
+    }
+
+    function frame(now) {
+      requestAnimationFrame(frame);
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      time += dt;
+      pulseBoost = Math.max(0, pulseBoost - dt * 1.6);
+      if (cam.autoRotate && !cam.drag) cam.yaw += dt * (0.16 + 0.10 * Math.sin(time * 0.6));
+
+      const eye = eyePosition();
+      const view = lookAt(eye, cam.target, [0, 1, 0]);
+      const fov = 45 * Math.PI / 180;
+      const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      const proj = perspective(fov, aspect, 0.1, 220);
+      const viewProj = multiply(proj, view);
+      const projF = 1 / Math.tan(fov / 2);
+
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+      // Floor grid
+      gl.useProgram(floorProg);
+      gl.bindBuffer(gl.ARRAY_BUFFER, floorBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.uniformMatrix4fv(floorU.viewProj, false, viewProj);
+      gl.uniform3fv(floorU.color, [0.32, 0.62, 0.48]);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      // Ground shadows (soft dark discs on the floor)
+      gl.depthMask(false);
+      gl.disable(gl.DEPTH_TEST);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      nodes.forEach((node) => {
+        const shadowPos = [node.pos[0], -0.35, node.pos[2]];
+        drawSphere(shadowProg, shadowPos, 1.0, [0,0,0], 1, {
+          viewProj: shadowU.viewProj, viewProjValue: viewProj,
+          center: shadowU.center, radius: shadowU.radius,
+          f: shadowU.f, fValue: projF, aspect: shadowU.aspect, aspectValue: aspect,
+        });
+      });
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+      // Glows (no depth write, behind spheres)
+      gl.depthMask(false);
+      gl.disable(gl.DEPTH_TEST);
+      nodes.forEach((node, index) => {
+        const breathe = 1 + 0.10 * Math.sin(time * 1.6 + index * 0.7) + pulseBoost * 0.55;
+        drawSphere(glowProg, node.pos, 1.02, node.color, 0.38 * breathe, {
+          viewProj: glowU.viewProj, viewProjValue: viewProj,
+          center: glowU.center, radius: glowU.radius,
+          f: glowU.f, fValue: projF, aspect: glowU.aspect, aspectValue: aspect,
+          color: glowU.color, intensity: glowU.intensity,
+        });
+      });
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+
+      // Edges (depth tested, no depth write), then bright billboard spheres.
+      gl.depthMask(false);
+      gl.useProgram(edgeProg);
+      gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 32, 24);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 32, 28);
+      gl.uniformMatrix4fv(edgeU.viewProj, false, viewProj);
+      gl.uniform3fv(edgeU.eye, eye);
+      gl.uniform1f(edgeU.width, 0.034);
+      gl.uniform1f(edgeU.time, time);
+      gl.uniform1f(edgeU.flow, flowActive ? 1 : 0);
+      edges.forEach((edge, index) => {
+        gl.uniform3fv(edgeU.color, edge.color);
+        gl.uniform1f(edgeU.alpha, edge.branch ? 0.42 : 0.66);
+        gl.drawArrays(gl.TRIANGLES, index * 6, 6);
+      });
+
+      // Spheres are billboards: draw them last so the floor/edges cannot
+      // occlude their front hemisphere.
+      gl.disable(gl.DEPTH_TEST);
+      nodes.forEach((node, index) => {
+        const isBranch = node.id === 'local' || node.id === 'cloud';
+        const radius = isBranch ? 0.60 : 0.72;
+        const breathe = 1 + 0.035 * Math.sin(time * 1.9 + index * 0.9) + pulseBoost * 0.08;
+        // Hover scale
+        let hoverScale = 1;
+        if (hover.x >= 0) {
+          const pp = projectPoint(node.pos, viewProj);
+          if (pp) {
+            const dx = pp.x / canvas.clientWidth - hover.x;
+            const dy = pp.y / canvas.clientHeight - hover.y;
+            if (Math.hypot(dx, dy) < 0.055) hoverScale = 1.22;
+          }
+        }
+        drawSphere(sphereProg, node.pos, radius * breathe * hoverScale, node.color, 1 + pulseBoost * 0.9, {
+          viewProj: sphereU.viewProj, viewProjValue: viewProj,
+          center: sphereU.center, radius: sphereU.radius,
+          f: sphereU.f, fValue: projF, aspect: sphereU.aspect, aspectValue: aspect,
+          color: sphereU.color, glow: sphereU.glow,
+        });
+      });
+
+      // Particles along the main pipeline
+      if (flowActive) {
+        const speedBoost = 1 + pulseBoost * 2.4;
+        for (let i = 0; i < particles.length; i++) {
+          const p = particles[i];
+          p.x += dt * p.speed * speedBoost;
+          if (p.x > 10) p.x = -10;
+          const t = (p.x + 10) / 20;
+          const color = t < 0.25 ? [0.90, 0.97, 0.92]
+            : t < 0.5 ? [0.62, 1.00, 0.54]
+            : t < 0.75 ? [0.36, 0.78, 1.00]
+            : t < 0.9 ? [0.98, 0.75, 0.14] : [0.66, 0.33, 0.97];
+          particleData.set([p.x, 0.05, p.z, color[0], color[1], color[2], p.size], i * 7);
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, particleBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, particleData);
+        gl.useProgram(particleProg);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+        gl.uniformMatrix4fv(particleU.viewProj, false, viewProj);
+        gl.uniform1f(particleU.scale, 2.6 * (window.devicePixelRatio || 1) * (canvas.clientHeight / 560));
+        gl.drawArrays(gl.POINTS, 0, particles.length);
+      }
+      gl.depthMask(true);
+
+      // Labels follow projected node centres.
+      nodes.forEach((node) => {
+        const el = labelEls[node.id];
+        if (!el) return;
+        const p = projectPoint(node.pos, viewProj);
+        if (!p) { el.style.display = 'none'; return; }
+        el.style.display = '';
+        const w = canvas.clientWidth;
+        el.style.left = Math.max(48, Math.min(w - 48, p.x)) + 'px';
+        el.style.top = (p.y + (node.offset || 40)) + 'px';
+      });
+    }
+    requestAnimationFrame(frame);
+  }
+</script>
+</body>
+</html>

@@ -27,10 +27,12 @@ Short, durable rationale for choices that are easy to question later. Nothing he
 
 - **Local first.** Auto routing and Local Qwen are free and use the connected Ollama worker. If the worker is unavailable, a clearly labelled built-in demo responder answers.
 - **Gemini is explicit.** Cloud Gemini is selectable, requires both `GEMINI_API_KEY` and `GEMINI_MODEL`, and is never called automatically by Auto routing.
-- **Cloud energy is N/A.** Gemini energy and CO₂e are neither measured nor estimated. Missing local measurements also stay `N/A`, never `0`.
-- **CO₂e is stored, not recalculated.** The worker multiplies NVML-measured energy by `CARBON_CASCADE_GRID_INTENSITY`, stores the factor on each row, and the dashboard displays the recorded value.
+- **Cloud energy is estimated, never measured.** Gemini energy and CO₂e stay `N/A` as measurements. A separate published estimate (Google 2025 median, 0.24 Wh, with an explicit ×0.5–×2 sensitivity envelope) is labelled `ESTIMATE` and never mixed with measured values. Missing local measurements also stay `N/A`, never `0`.
+- **Grid provenance is explicit.** The worker prefers a live grid reading (UK/GB keyless via NESO; Electricity Maps or WattTime with keys), caches it briefly, and records `grid_source` and `grid_zone` on each row. If no feed is reachable it falls back to `CARBON_CASCADE_GRID_INTENSITY` and labels the reading `STATIC`. The UI always shows which one was used.
+- **CO₂e is stored, not recalculated.** The worker multiplies NVML-measured energy by the stored grid factor. It is an estimate, not a direct measurement.
 - **Latency means real inference.** Demo, cache, failed and zero-latency rows are excluded. Median and p95 are reported alongside the average.
-- **Benchmarks make no fake savings claim.** A savings comparison appears only when Gemini-only baseline rows exist; otherwise the page states that no baseline was found.
+- **Benchmarks are controlled and separate.** `benchmark.py` runs 200 real local prompts across five classes and stores them in `benchmark_runs`, never `routing_logs`. Means carry bootstrap 95% confidence intervals. Cloud is not benchmarked; the comparison is directional and estimate-based.
+- **The Judge card is real WebGL.** Judge mode embeds a WebGL2 perspective scene with an HTML-label overlay and a clear fallback when WebGL2 is unavailable. It uses the same database aggregates as the rest of the page.
 
 ## Cost guardrails
 

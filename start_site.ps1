@@ -62,7 +62,10 @@ Start-Process -FilePath $py -ArgumentList $workerArgs -WorkingDirectory $root -W
 
 Start-Sleep -Seconds 2
 
-$siteArgs = '-m streamlit run dashboard.py --server.port 8501 --server.address 0.0.0.0'
+# Bind to loopback by default. Set CARBON_CASCADE_BIND_ADDRESS=0.0.0.0 only when
+# the dashboard intentionally needs to be reachable from other machines.
+$bind = if ($env:CARBON_CASCADE_BIND_ADDRESS) { $env:CARBON_CASCADE_BIND_ADDRESS } else { '127.0.0.1' }
+$siteArgs = "-m streamlit run dashboard.py --server.port 8501 --server.address $bind"
 Start-Process -FilePath $py -ArgumentList $siteArgs -WorkingDirectory $root
 
 Write-Host 'Carbon Cascade is starting.'

@@ -30,9 +30,8 @@ def check_quality(prompt, answer):
             return False, f"Too many sentences: {count}"
 
     # Conciseness requirement for summaries
-    if "summarize" in prompt_lower:
-        if words > 120:
-            return False, "Summary exceeds 120 words"
+    if "summarize" in prompt_lower and words > 120:
+        return False, "Summary exceeds 120 words"
 
     # General response length check
     if words > 1000:

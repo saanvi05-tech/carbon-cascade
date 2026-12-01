@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carbon Cascade — 3D Routing Flow</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #080c0a; color: #e8ede9; font-family: 'Inter', system-ui, sans-serif; overflow: hidden; -webkit-font-smoothing: antialiased; }
+  #canvas { display: block; width: 100vw; height: 100vh; }
+
+  /* Glassmorphism panels */
+  .glass {
+    background: rgba(12, 24, 18, 0.72);
+    backdrop-filter: blur(20px) saturate(1.4);
+    -webkit-backdrop-filter: blur(20px) saturate(1.4);
+    border: 1px solid rgba(157, 255, 214, 0.08);
+    border-radius: 16px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+
+  .overlay {
+    position: absolute; top: 24px; left: 24px; z-index: 10;
+    padding: 20px 24px; width: 280px;
+  }
+  .overlay .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .overlay .brand-mark {
+    width: 32px; height: 32px; border-radius: 8px;
+    background: linear-gradient(135deg, #1f3a2e, #2d5a45);
+    display: flex; align-items: center; justify-content: center;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;
+    color: #9dff8a; border: 1px solid rgba(157, 255, 214, 0.2);
+  }
+  .overlay .brand-text { font-size: 13px; font-weight: 600; color: #e8ede9; letter-spacing: -0.01em; }
+  .overlay .brand-sub { font-size: 10px; color: #5a6a62; font-family: 'JetBrains Mono', monospace; letter-spacing: 0.08em; text-transform: uppercase; }
+  .overlay h1 { font-size: 15px; font-weight: 600; color: #e8ede9; margin-bottom: 4px; letter-spacing: -0.01em; }
+  .overlay p { font-size: 11px; color: #6a7a72; line-height: 1.5; margin-bottom: 14px; }
+  .stat-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.04); }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-label { font-size: 10px; color: #5a6a62; font-family: 'JetBrains Mono', monospace; letter-spacing: 0.04em; text-transform: uppercase; }
+  .stat-value { font-size: 12px; font-weight: 600; color: #9dff8a; font-family: 'JetBrains Mono', monospace; }
+  .stat-value.amber { color: #fbbf24; }
+  .stat-value.blue { color: #5cc8ff; }
+
+  .legend {
+    position: absolute; top: 24px; right: 24px; z-index: 10;
+    padding: 16px 20px; width: 180px;
+  }
+  .legend-title { font-size: 10px; color: #5a6a62; font-family: 'JetBrains Mono', monospace; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 10px; }
+  .legend-item { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 11px; color: #8a9a92; }
+  .legend-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 8px currentColor; }
+  .legend-line { width: 20px; height: 1px; flex-shrink: 0; }
+
+  .title-bar {
+    position: absolute; bottom: 80px; left: 50%; transform: translateX(-50%); z-index: 10;
+    text-align: center; pointer-events: none;
+  }
+  .title-bar h2 { font-size: 12px; color: #5a6a62; font-weight: 500; letter-spacing: 0.15em; text-transform: uppercase; font-family: 'JetBrains Mono', monospace; }
+  .title-bar p { font-size: 10px; color: #3a4a42; margin-top: 4px; letter-spacing: 0.05em; }
+
+  .controls {
+    position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 10;
+    display: flex; gap: 6px; padding: 6px;
+    background: rgba(12, 24, 18, 0.72); backdrop-filter: blur(20px);
+    border: 1px solid rgba(157, 255, 214, 0.08); border-radius: 12px;
+  }
+  .controls button {
+    background: transparent; border: 1px solid transparent; border-radius: 8px;
+    color: #6a7a72; padding: 8px 14px; font-size: 11px; cursor: pointer;
+    font-family: 'JetBrains Mono', monospace; letter-spacing: 0.04em;
+    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .controls button:hover { color: #9dff8a; background: rgba(157, 255, 214, 0.06); }
+  .controls button.active { color: #9dff8a; background: rgba(157, 255, 214, 0.1); border-color: rgba(157, 255, 214, 0.2); }
+
+  .corner-accent {
+    position: absolute; bottom: 24px; right: 24px; z-index: 10;
+    font-size: 9px; color: #3a4a42; font-family: 'JetBrains Mono', monospace;
+    letter-spacing: 0.1em; text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<div class="overlay glass">
+  <div class="brand">
+    <div class="brand-mark">CC</div>
+    <div>
+      <div class="brand-text">Carbon Cascade</div>
+      <div class="brand-sub">Routing Pipeline</div>
+    </div>
+  </div>
+  <h1>Live Routing Flow</h1>
+  <p>Real-time 3D visualization of the carbon-aware decision pipeline. 47 logged requests.</p>
+  <div class="stat-row"><span class="stat-label">Logged rows</span><span class="stat-value">47</span></div>
+  <div class="stat-row"><span class="stat-label">Local / Cloud</span><span class="stat-value">39 / 3</span></div>
+  <div class="stat-row"><span class="stat-label">Measured energy</span><span class="stat-value amber">0.42 Wh</span></div>
+  <div class="stat-row"><span class="stat-label">Grid intensity</span><span class="stat-value blue">386 g/kWh</span></div>
+  <div class="stat-row"><span class="stat-label">Carbon-aware</span><span class="stat-value">Active</span></div>
+  <div class="stat-row"><span class="stat-label">Baseline rows</span><span class="stat-value">8</span></div>
+</div>
+
+<div class="legend glass">
+  <div class="legend-title">Pipeline</div>
+  <div class="legend-item"><span class="legend-dot" style="color:#9dff8a;background:#9dff8a"></span>Prompt → Classify</div>
+  <div class="legend-item"><span class="legend-dot" style="color:#5cc8ff;background:#5cc8ff"></span>Route → Local</div>
+  <div class="legend-item"><span class="legend-dot" style="color:#fbbf24;background:#fbbf24"></span>Measure → Energy</div>
+  <div class="legend-item"><span class="legend-dot" style="color:#a855f7;background:#a855f7"></span>Verify → Quality</div>
+  <div class="legend-item"><span class="legend-line" style="background:#ff6b6b"></span>Cloud (Gemini)</div>
+</div>
+
+<div class="title-bar">
+  <h2>Carbon-Aware Decision Pipeline</h2>
+  <p>Prompt → Classify → Route → Measure → Verify</p>
+</div>
+
+<div class="controls">
+  <button id="btn-flow" class="active">Flow</button>
+  <button id="btn-pulse">Pulse</button>
+  <button id="btn-rotate">Rotate</button>
+  <button id="btn-reset">Reset</button>
+</div>
+
+<div class="corner-accent">Three.js · WebGL · Real-time</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x080c0a, 0.02);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(0, 10, 26);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.autoRotate = false;
+controls.autoRotateSpeed = 0.4;
+controls.target.set(0, 1.5, 0);
+controls.maxDistance = 40;
+controls.minDistance = 12;
+
+// Post-processing: bloom
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.8, 0.4, 0.3);
+composer.addPass(bloomPass);
+
+// Lighting
+const ambient = new THREE.AmbientLight(0x304050, 0.5);
+scene.add(ambient);
+const dirLight = new THREE.DirectionalLight(0x9dff8a, 0.6);
+dirLight.position.set(8, 12, 6);
+scene.add(dirLight);
+const pointLight1 = new THREE.PointLight(0x5cc8ff, 0.8, 25);
+pointLight1.position.set(-6, 6, 4);
+scene.add(pointLight1);
+const pointLight2 = new THREE.PointLight(0xfbbf24, 0.5, 20);
+pointLight2.position.set(6, 4, -4);
+scene.add(pointLight2);
+
+// Node definitions
+const nodeData = [
+  { name: 'Prompt', x: -12, color: 0xffffff, size: 0.9, label: '01' },
+  { name: 'Classify', x: -6, color: 0x9dff8a, size: 0.85, label: '02' },
+  { name: 'Route', x: 0, color: 0x5cc8ff, size: 0.9, label: '03' },
+  { name: 'Measure', x: 6, color: 0xfbbf24, size: 0.85, label: '04' },
+  { name: 'Verify', x: 12, color: 0xa855f7, size: 0.85, label: '05' },
+];
+
+const nodeMeshes = [];
+nodeData.forEach((n, i) => {
+  // Core sphere
+  const geo = new THREE.SphereGeometry(n.size, 48, 48);
+  const mat = new THREE.MeshStandardMaterial({
+    color: n.color, emissive: n.color, emissiveIntensity: 0.25,
+    metalness: 0.6, roughness: 0.25,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(n.x, 2, 0);
+  scene.add(mesh);
+  nodeMeshes.push(mesh);
+
+  // Glow shell
+  const shellGeo = new THREE.SphereGeometry(n.size * 1.6, 32, 32);
+  const shellMat = new THREE.MeshBasicMaterial({ color: n.color, transparent: true, opacity: 0.06, side: THREE.BackSide });
+  const shell = new THREE.Mesh(shellGeo, shellMat);
+  shell.position.set(n.x, 2, 0);
+  scene.add(shell);
+
+  // Ring
+  const ringGeo = new THREE.TorusGeometry(n.size + 0.25, 0.025, 16, 64);
+  const ringMat = new THREE.MeshBasicMaterial({ color: n.color, transparent: true, opacity: 0.5 });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.position.set(n.x, 2, 0);
+  ring.rotation.x = Math.PI / 2;
+  scene.add(ring);
+
+  // Label sprite
+  const canvas2 = document.createElement('canvas');
+  canvas2.width = 256; canvas2.height = 80;
+  const ctx = canvas2.getContext('2d');
+  ctx.fillStyle = '#9dff8a';
+  ctx.font = '600 14px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(n.name.toUpperCase(), 128, 32);
+  ctx.fillStyle = '#5a6a62';
+  ctx.font = '400 11px "JetBrains Mono", monospace';
+  ctx.fillText(n.label, 128, 56);
+  const texture = new THREE.CanvasTexture(canvas2);
+  const spriteMat = new THREE.SpriteMaterial({ map: texture, transparent: true, opacity: 0.9 });
+  const sprite = new THREE.Sprite(spriteMat);
+  sprite.position.set(n.x, 4.5, 0);
+  sprite.scale.set(2.8, 0.88, 1);
+  scene.add(sprite);
+});
+
+// Connection tubes
+for (let i = 0; i < nodeData.length - 1; i++) {
+  const start = new THREE.Vector3(nodeData[i].x, 2, 0);
+  const end = new THREE.Vector3(nodeData[i+1].x, 2, 0);
+  const mid = new THREE.Vector3((nodeData[i].x + nodeData[i+1].x) / 2, 2.3, 0);
+  const curve = new THREE.CatmullRomCurve3([start, mid, end]);
+  const tubeGeo = new THREE.TubeGeometry(curve, 32, 0.04, 8, false);
+  const tubeMat = new THREE.MeshBasicMaterial({ color: 0x2a4a3a, transparent: true, opacity: 0.35 });
+  const tube = new THREE.Mesh(tubeGeo, tubeMat);
+  scene.add(tube);
+}
+
+// Branch: Route → Local (up-right) and Cloud (down-right)
+const branches = [
+  { name: 'LOCAL QWEN', x: 3, y: 5.5, z: 2.5, color: 0x9dff8a, size: 0.65 },
+  { name: 'CLOUD GEMINI', x: 3, y: -1.5, z: 2.5, color: 0x5cc8ff, size: 0.65 },
+];
+branches.forEach((b) => {
+  const geo = new THREE.SphereGeometry(b.size, 32, 32);
+  const mat = new THREE.MeshStandardMaterial({ color: b.color, emissive: b.color, emissiveIntensity: 0.35, metalness: 0.5, roughness: 0.3 });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(b.x, b.y, b.z);
+  scene.add(mesh);
+
+  const shellGeo = new THREE.SphereGeometry(b.size * 1.8, 24, 24);
+  const shellMat = new THREE.MeshBasicMaterial({ color: b.color, transparent: true, opacity: 0.05, side: THREE.BackSide });
+  const shell = new THREE.Mesh(shellGeo, shellMat);
+  shell.position.set(b.x, b.y, b.z);
+  scene.add(shell);
+
+  const canvas2 = document.createElement('canvas');
+  canvas2.width = 256; canvas2.height = 64;
+  const ctx = canvas2.getContext('2d');
+  ctx.fillStyle = b.color === 0x9dff8a ? '#9dff8a' : '#5cc8ff';
+  ctx.font = '600 18px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(b.name, 128, 40);
+  const texture = new THREE.CanvasTexture(canvas2);
+  const spriteMat = new THREE.SpriteMaterial({ map: texture, transparent: true, opacity: 0.9 });
+  const sprite = new THREE.Sprite(spriteMat);
+  sprite.position.set(b.x, b.y + 1.5, b.z);
+  sprite.scale.set(2.4, 0.6, 1);
+  scene.add(sprite);
+
+  // Branch tube
+  const start = new THREE.Vector3(0, 2, 0);
+  const end = new THREE.Vector3(b.x, b.y, b.z);
+  const mid = new THREE.Vector3(b.x * 0.5, (2 + b.y) / 2, b.z * 0.5);
+  const curve = new THREE.CatmullRomCurve3([start, mid, end]);
+  const tubeGeo = new THREE.TubeGeometry(curve, 32, 0.035, 8, false);
+  const tubeMat = new THREE.MeshBasicMaterial({ color: b.color, transparent: true, opacity: 0.25 });
+  const tube = new THREE.Mesh(tubeGeo, tubeMat);
+  scene.add(tube);
+});
+
+// Particle flow system with trails
+const particleCount = 300;
+const particleGeo = new THREE.BufferGeometry();
+const particlePositions = new Float32Array(particleCount * 3);
+const particleColors = new Float32Array(particleCount * 3);
+const particleSizes = new Float32Array(particleCount);
+const particleSpeeds = new Float32Array(particleCount);
+
+for (let i = 0; i < particleCount; i++) {
+  particlePositions[i * 3] = -14 + Math.random() * 28;
+  particlePositions[i * 3 + 1] = 2 + (Math.random() - 0.5) * 0.3;
+  particlePositions[i * 3 + 2] = (Math.random() - 0.5) * 0.3;
+  particleSpeeds[i] = 0.02 + Math.random() * 0.04;
+  const c = new THREE.Color(0x9dff8a);
+  particleColors[i * 3] = c.r;
+  particleColors[i * 3 + 1] = c.g;
+  particleColors[i * 3 + 2] = c.b;
+  particleSizes[i] = Math.random() * 0.12 + 0.04;
+}
+
+particleGeo.setAttribute('position', new THREE.BufferAttribute(particlePositions, 3));
+particleGeo.setAttribute('color', new THREE.BufferAttribute(particleColors, 3));
+particleGeo.setAttribute('size', new THREE.BufferAttribute(particleSizes, 1));
+
+const particleMat = new THREE.PointsMaterial({
+  size: 0.12, vertexColors: true, transparent: true, opacity: 0.9,
+  sizeAttenuation: true, blending: THREE.AdditiveBlending, depthWrite: false,
+});
+const particles = new THREE.Points(particleGeo, particleMat);
+scene.add(particles);
+
+// Energy pulse ring
+const energyRingGeo = new THREE.TorusGeometry(1.8, 0.02, 16, 80);
+const energyRingMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.7 });
+const energyRing = new THREE.Mesh(energyRingGeo, energyRingMat);
+energyRing.position.set(6, 2, 0);
+energyRing.rotation.x = Math.PI / 2;
+scene.add(energyRing);
+
+const energyRing2 = new THREE.Mesh(
+  new THREE.TorusGeometry(2.2, 0.015, 16, 80),
+  new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.3 })
+);
+energyRing2.position.set(6, 2, 0);
+energyRing2.rotation.x = Math.PI / 2;
+scene.add(energyRing2);
+
+// Ground grid with fade
+const gridHelper = new THREE.GridHelper(50, 50, 0x1a3a2e, 0x0d1f17);
+gridHelper.position.y = -2;
+scene.add(gridHelper);
+
+// Star field
+const starCount = 500;
+const starGeo = new THREE.BufferGeometry();
+const starPos = new Float32Array(starCount * 3);
+for (let i = 0; i < starCount; i++) {
+  starPos[i * 3] = (Math.random() - 0.5) * 80;
+  starPos[i * 3 + 1] = Math.random() * 40 + 5;
+  starPos[i * 3 + 2] = (Math.random() - 0.5) * 80;
+}
+starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+const starMat = new THREE.PointsMaterial({ color: 0x4a6a5a, size: 0.08, transparent: true, opacity: 0.6 });
+const stars = new THREE.Points(starGeo, starMat);
+scene.add(stars);
+
+// State
+let autoRotate = false;
+let flowActive = true;
+let time = 0;
+
+function getColorForX(x) {
+  if (x < -9) return new THREE.Color(0xffffff);
+  if (x < -3) return new THREE.Color(0x9dff8a);
+  if (x < 3) return new THREE.Color(0x5cc8ff);
+  if (x < 9) return new THREE.Color(0xfbbf24);
+  return new THREE.Color(0xa855f7);
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  time += 0.016;
+
+  // Energy ring pulse
+  const pulse = 1 + 0.15 * Math.sin(time * 2.5);
+  energyRing.scale.set(pulse, pulse, 1);
+  energyRing.material.opacity = 0.5 + 0.3 * Math.sin(time * 2.5);
+  energyRing2.scale.set(1.1 + 0.1 * Math.sin(time * 2.5 + 1), 1.1 + 0.1 * Math.sin(time * 2.5 + 1), 1);
+  energyRing2.material.opacity = 0.2 + 0.15 * Math.sin(time * 2.5 + 1);
+
+  // Node pulse
+  nodeMeshes.forEach((m, i) => {
+    const s = 1 + 0.04 * Math.sin(time * 1.8 + i * 1.5);
+    m.scale.set(s, s, s);
+    m.material.emissiveIntensity = 0.2 + 0.15 * Math.sin(time * 1.8 + i * 1.5);
+  });
+
+  // Branch nodes pulse
+  scene.children.forEach((c) => {
+    if (c.isMesh && c.material && c.material.emissiveIntensity !== undefined && c.geometry && c.geometry.type === 'SphereGeometry' && c.position.y !== 2) {
+      c.material.emissiveIntensity = 0.25 + 0.15 * Math.sin(time * 2 + c.position.x);
+    }
+  });
+
+  // Particle flow
+  if (flowActive) {
+    const pos = particleGeo.attributes.position.array;
+    const col = particleGeo.attributes.color.array;
+    for (let i = 0; i < particleCount; i++) {
+      pos[i * 3] += particleSpeeds[i];
+      if (pos[i * 3] > 15) {
+        pos[i * 3] = -15;
+        pos[i * 3 + 1] = 2 + (Math.random() - 0.5) * 0.4;
+        pos[i * 3 + 2] = (Math.random() - 0.5) * 0.4;
+      }
+      const c = getColorForX(pos[i * 3]);
+      col[i * 3] = c.r;
+      col[i * 3 + 1] = c.g;
+      col[i * 3 + 2] = c.b;
+    }
+    particleGeo.attributes.position.needsUpdate = true;
+    particleGeo.attributes.color.needsUpdate = true;
+  }
+
+  // Star twinkle
+  stars.material.opacity = 0.4 + 0.2 * Math.sin(time * 0.5);
+
+  controls.autoRotate = autoRotate;
+  controls.update();
+  composer.render();
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Controls
+document.getElementById('btn-flow').addEventListener('click', (e) => {
+  flowActive = !flowActive;
+  e.target.classList.toggle('active');
+  particleMat.opacity = flowActive ? 0.9 : 0.15;
+});
+document.getElementById('btn-pulse').addEventListener('click', () => {
+  energyRing.scale.set(2.5, 2.5, 2.5);
+  energyRing2.scale.set(3, 3, 3);
+  setTimeout(() => { energyRing.scale.set(1, 1, 1); energyRing2.scale.set(1.1, 1.1, 1.1); }, 400);
+});
+document.getElementById('btn-rotate').addEventListener('click', (e) => {
+  autoRotate = !autoRotate;
+  e.target.classList.toggle('active');
+});
+document.getElementById('btn-reset').addEventListener('click', () => {
+  camera.position.set(0, 10, 26);
+  controls.target.set(0, 1.5, 0);
+  controls.reset();
+});
+</script>
+</body>
+</html>
+PY

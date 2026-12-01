@@ -15,7 +15,7 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 from config import get_setting
@@ -63,10 +63,8 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE users ADD COLUMN password_changed_at REAL NOT NULL DEFAULT 0"
             )
-    try:
+    with suppress(OSError):
         os.chmod(DB_PATH, 0o600)
-    except OSError:
-        pass
 
 
 def hash_password(password: str, *, iterations: int = ITERATIONS) -> str:
@@ -131,7 +129,7 @@ def _row_to_user(row: sqlite3.Row | None) -> dict | None:
         "created_at": float(row["created_at"]),
         "last_login": float(row["last_login"]) if row["last_login"] else None,
         "password_changed_at": float(row["password_changed_at"])
-        if "password_changed_at" in row.keys() and row["password_changed_at"]
+        if "password_changed_at" in row.keys() and row["password_changed_at"]  # noqa: SIM118
         else 0.0,
     }
 
@@ -229,6 +227,7 @@ def set_role(user_id: int | str, role: str) -> bool:
         uid = int(user_id)
     except (TypeError, ValueError):
         return False
+    init_db()
     with closing(connect()) as conn, conn:
         cur = conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, uid))
     return cur.rowcount > 0
@@ -239,6 +238,7 @@ def set_active(user_id: int | str, active: bool) -> bool:
         uid = int(user_id)
     except (TypeError, ValueError):
         return False
+    init_db()
     with closing(connect()) as conn, conn:
         cur = conn.execute(
             "UPDATE users SET active = ? WHERE id = ?", (1 if active else 0, uid)
@@ -253,6 +253,7 @@ def change_password(user_id: int | str, current: str, new_password: str) -> bool
     except (TypeError, ValueError):
         return False
     new_password = validate_password(new_password)
+    init_db()
     with closing(connect()) as conn, conn:
         row = conn.execute(
             "SELECT password_hash FROM users WHERE id = ?", (uid,)

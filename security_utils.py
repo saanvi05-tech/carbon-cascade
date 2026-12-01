@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import stat
 from pathlib import Path
 
@@ -18,7 +17,9 @@ def allowed_db_roots(app_root: Path) -> list[Path]:
     """Folders a user-supplied database path may live in."""
     roots = [app_root]
     raw = os.environ.get("CARBON_CASCADE_DB_DIR", "")
-    for part in re.split(r"[;:]", raw):
+    # os.pathsep is ';' on Windows, where ':' is part of a drive letter.
+    # Splitting on both characters silently broke absolute Windows paths.
+    for part in raw.split(os.pathsep):
         part = part.strip()
         if not part:
             continue

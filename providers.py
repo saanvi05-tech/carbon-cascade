@@ -3,9 +3,9 @@ import time
 from pathlib import Path
 
 import requests
+from dotenv import load_dotenv
 
 from config import MAX_PROMPT_CHARS, get_setting
-from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().with_name(".env"))
 
@@ -59,11 +59,17 @@ def run_local(prompt):
     response.raise_for_status()
     data = response.json()
 
+
     return {
         "answer": data["answer"],
         "model": data["model"],
         "provider": data["provider"],
         "latency_ms": data["latency_ms"],
+        "request_latency_ms": data.get("request_latency_ms"),
+        "measurement_duration_seconds": data.get(
+            "measurement_duration_seconds"
+        ),
+        "gpu_samples": data.get("gpu_samples"),
         "input_tokens": data.get("input_tokens", 0),
         "output_tokens": data.get("output_tokens", 0),
         "energy_wh": data.get("energy_wh"),
@@ -71,7 +77,15 @@ def run_local(prompt):
         "measurement_method": data.get("measurement_method"),
         "average_gpu_power_w": data.get("average_gpu_power_w"),
         "grid_intensity": data.get("grid_intensity"),
+        "grid_source": data.get("grid_source"),
+        "grid_zone": data.get("grid_zone"),
+        "grid_provider": data.get("grid_provider"),
+        "grid_live": data.get("grid_live"),
+        "grid_stale": data.get("grid_stale"),
+        "grid_label": data.get("grid_label"),
+        "grid_fetched_at": data.get("grid_fetched_at"),
     }
+
 
 
 def run_gemini(prompt):

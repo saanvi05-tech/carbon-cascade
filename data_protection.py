@@ -45,7 +45,7 @@ def _cipher():
         return None
     from cryptography.fernet import Fernet
 
-    digest = hashlib.sha256(f"cc-userdata-v1|{secret}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"cc-userdata-v1|{secret}".encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
@@ -53,7 +53,7 @@ def encrypt_row(row: dict) -> str:
     cipher = _cipher()
     if cipher is None:
         raise RuntimeError("No encryption secret is configured")
-    payload = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
     return PREFIX + cipher.encrypt(payload).decode("ascii")
 
 
@@ -65,7 +65,7 @@ def decrypt_row(value: str) -> dict:
     text = str(value or "")
     if not text.startswith(PREFIX):
         raise ValueError("Stored value is not an encrypted row")
-    payload = cipher.decrypt(text[len(PREFIX):].encode("ascii"))
+    payload = cipher.decrypt(text[len(PREFIX):].encode())
     row = json.loads(payload.decode("utf-8"))
     if not isinstance(row, dict):
         raise ValueError("Stored value is not a JSON object")
@@ -81,8 +81,8 @@ def prompt_fingerprint(prompt: str) -> str:
     secret = _secret()
     if not secret:
         return "N/A"
-    key = hashlib.sha256(f"cc-run-receipt-v1|{secret}".encode("utf-8")).digest()
-    text = str(prompt or "").strip().encode("utf-8")
+    key = hashlib.sha256(f"cc-run-receipt-v1|{secret}".encode()).digest()
+    text = str(prompt or "").strip().encode()
     return hmac.new(key, text, hashlib.sha256).hexdigest()
 
 

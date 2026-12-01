@@ -1,114 +1,132 @@
 
-import time
+import contextlib
 import threading
+import time
+
 import pynvml
 
 
 def measure_gpu_energy(function, *args, interval=0.1, **kwargs):
     """
-    Run the supplied function exactly once and measure GPU energy.
+    Execute inference exactly once.
 
-    If NVIDIA telemetry is unavailable, inference still runs and
-    energy metrics are returned as None.
+    Measures inference latency and estimates GPU energy
+    using NVML power samples and trapezoidal integration.
     """
 
-    initialized = False
-
-    # Initialize GPU monitoring.
     try:
         pynvml.nvmlInit()
-        initialized = True
-
         handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-
-        start_time = time.perf_counter()
-        initial_power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000
+        initial_power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0
 
     except Exception as error:
-        if initialized:
-            try:
-                pynvml.nvmlShutdown()
-            except Exception:
-                pass
+        with contextlib.suppress(Exception):
+            pynvml.nvmlShutdown()
 
-        # Run inference once, without GPU monitoring.
+        inference_start = time.perf_counter()
         result = function(*args, **kwargs)
+        inference_end = time.perf_counter()
 
         return result, {
             "energy_wh": None,
             "average_gpu_power_w": None,
             "duration_seconds": None,
+            "inference_latency_ms": round(
+                (inference_end - inference_start) * 1000, 2
+            ),
             "samples": 0,
             "measurement_method": (
-                "Unavailable: " + str(error)
-            )
+                "Unavailable: NVML initialization failed: " + str(error)
+            ),
         }
 
+    start_time = time.perf_counter()
     readings = [(start_time, initial_power)]
+    readings_lock = threading.Lock()
     stop_event = threading.Event()
 
     def sample_gpu():
-        while not stop_event.is_set():
+        while not stop_event.wait(interval):
             try:
-                current_time = time.perf_counter()
-                power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000
-                readings.append((current_time, power))
+                sample_time = time.perf_counter()
+                power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0
+
+                with readings_lock:
+                    readings.append((sample_time, power))
+
             except Exception:
                 pass
 
-            stop_event.wait(interval)
-
     monitor_thread = threading.Thread(
         target=sample_gpu,
-        daemon=True
+        daemon=True,
     )
 
     try:
         monitor_thread.start()
 
-        # Inference is executed exactly once.
+        inference_start = time.perf_counter()
         result = function(*args, **kwargs)
+        inference_end = time.perf_counter()
 
-        stop_time = time.perf_counter()
+        inference_latency_ms = round(
+            (inference_end - inference_start) * 1000, 2
+        )
 
         try:
-            final_power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000
-            readings.append((stop_time, final_power))
+            final_power = (
+                pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0
+            )
+            final_sample_time = time.perf_counter()
+
+            with readings_lock:
+                readings.append((final_sample_time, final_power))
+
         except Exception:
             pass
 
         stop_event.set()
         monitor_thread.join()
 
-        readings.sort(key=lambda item: item[0])
+        with readings_lock:
+            readings_copy = sorted(readings, key=lambda item: item[0])
 
         energy_wh = 0.0
 
-        for i in range(1, len(readings)):
-            t1, p1 = readings[i - 1]
-            t2, p2 = readings[i]
+        for index in range(1, len(readings_copy)):
+            t1, p1 = readings_copy[index - 1]
+            t2, p2 = readings_copy[index]
 
-            dt = t2 - t1
-            average_power = (p1 + p2) / 2
+            duration = t2 - t1
+            average_power = (p1 + p2) / 2.0
+            energy_wh += average_power * duration / 3600.0
 
-            energy_wh += average_power * dt / 3600
+        measurement_duration = (
+            readings_copy[-1][0] - readings_copy[0][0]
+            if len(readings_copy) >= 2 else 0
+        )
 
-        duration = stop_time - start_time
-
-        if len(readings) < 2 or duration <= 0:
+        if len(readings_copy) < 2 or measurement_duration <= 0:
             energy_wh = None
             average_power = None
-            measurement_method = "Unavailable: insufficient GPU readings"
+            measurement_method = (
+                "Unavailable: insufficient GPU power samples"
+            )
         else:
-            average_power = energy_wh * 3600 / duration
-            measurement_method = "NVML GPU power monitoring"
+            average_power = (
+                energy_wh * 3600.0 / measurement_duration
+            )
+            measurement_method = (
+                "NVML sampled GPU power; trapezoidal integration"
+            )
 
         metrics = {
             "energy_wh": energy_wh,
             "average_gpu_power_w": average_power,
-            "duration_seconds": duration,
-            "samples": len(readings),
-            "measurement_method": measurement_method
+            "duration_seconds": measurement_duration,
+            "inference_latency_ms": inference_latency_ms,
+            "samples": len(readings_copy),
+            "measurement_method": measurement_method,
         }
 
         return result, metrics
@@ -119,9 +137,5 @@ def measure_gpu_energy(function, *args, interval=0.1, **kwargs):
         if monitor_thread.is_alive():
             monitor_thread.join()
 
-        if initialized:
-            try:
-                pynvml.nvmlShutdown()
-            except Exception:
-                pass
-
+        with contextlib.suppress(Exception):
+            pynvml.nvmlShutdown()
